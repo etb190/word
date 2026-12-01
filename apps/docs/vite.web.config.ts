@@ -53,7 +53,7 @@ export default defineConfig({
   plugins: [react(), relaxCspForWeb()],
   resolve: { alias: localAlias },
   build: {
-    outDir: '../../dist-web',
+    outDir: resolve(__dirname, 'dist-web'),
     emptyOutDir: true,
     target: 'es2022',
     // a Word clone legitimately ships big engines; raise the warning floor

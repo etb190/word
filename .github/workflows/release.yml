@@ -51,14 +51,12 @@ jobs:
 
       - name: Bundle report (the exe itself is the launcher; the app lives here)
         run: |
-          echo "Web bundle (raw): $(du -sh dist-web | cut -f1)"
-          echo "Web bundle (gzipped): $(find dist-web -type f | xargs gzip -9 -kc | wc -c | numfmt --to=iec 2>/dev/null || find dist-web -type f | xargs gzip -9 -kc | wc -c) bytes"
+          echo "Web bundle (raw): $(du -sh apps/docs/dist-web | cut -f1)"
+          echo "Web bundle (gzipped): $(find apps/docs/dist-web -type f | xargs gzip -9 -kc | wc -c | numfmt --to=iec 2>/dev/null || find apps/docs/dist-web -type f | xargs gzip -9 -kc | wc -c) bytes"
 
       - name: Zip the web app (offline hosting artifact)
         run: |
-          cd dist-web
-          zip -qr ../word-web.zip .
-          cd ..
+          (cd apps/docs/dist-web && zip -qr "$GITHUB_WORKSPACE/word-web.zip" .)
           sha256sum word-web.zip > word-web.zip.sha256
 
       - name: Upload web artifact (for the release)
@@ -72,7 +70,7 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: dist-web
+          path: apps/docs/dist-web
 
   deploy-pages:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')

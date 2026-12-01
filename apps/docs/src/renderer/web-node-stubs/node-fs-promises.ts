@@ -18,4 +18,18 @@ export const rename = (..._a: unknown[]) => unavailable('rename')
 export const rm = (..._a: unknown[]) => unavailable('rm')
 export const copyFile = (..._a: unknown[]) => unavailable('copyFile')
 export const open = (..._a: unknown[]) => unavailable('open')
-export default { readFile, writeFile, mkdir, stat, lstat, readdir, access, mkdtemp, unlink, rename, rm, copyFile, open }
+export default {
+  readFile,
+  writeFile,
+  mkdir,
+  stat,
+  lstat,
+  readdir,
+  access,
+  mkdtemp,
+  unlink,
+  rename,
+  rm,
+  copyFile,
+  open,
+}
