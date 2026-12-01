@@ -51,10 +51,8 @@ jobs:
 
       - name: Bundle report (the exe itself is the launcher; the app lives here)
         run: |
-          echo "Web bundle sizes:"
-          du -sh dist-web
-          echo "gzipped total:"
-          find dist-web -type f -exec gzip -9 -k {} \; ; du -ch dist-web/*.gz 2>/dev/null | tail -1 || true
+          echo "Web bundle (raw): $(du -sh dist-web | cut -f1)"
+          echo "Web bundle (gzipped): $(find dist-web -type f | xargs gzip -9 -kc | wc -c | numfmt --to=iec 2>/dev/null || find dist-web -type f | xargs gzip -9 -kc | wc -c) bytes"
 
       - name: Zip the web app (offline hosting artifact)
         run: |
