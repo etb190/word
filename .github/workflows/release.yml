@@ -1,0 +1,158 @@
+name: Release
+
+# Builds the two release artifacts on every push to main:
+#   1. the web (browser) renderer  -> GitHub Pages  (what Word.exe opens)
+#   2. Word.exe                    -> a portable launcher, far below 1 MB,
+#                                      attached to a GitHub Release
+# No installer: the exe is a single portable file, double-click and go.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the release, attach Word.exe
+  pages: write # deploy the web app
+  id-token: write # Pages deployment
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Cache electron binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/electron
+          key: electron-bin-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: electron-bin-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web renderer
+        run: npm run build:web
+
+      - name: Bundle report (the exe itself is the launcher; the app lives here)
+        run: |
+          echo "Web bundle sizes:"
+          du -sh dist-web
+          echo "gzipped total:"
+          find dist-web -type f -exec gzip -9 -k {} \; ; du -ch dist-web/*.gz 2>/dev/null | tail -1 || true
+
+      - name: Zip the web app (offline hosting artifact)
+        run: |
+          cd dist-web
+          zip -qr ../word-web.zip .
+          cd ..
+          sha256sum word-web.zip > word-web.zip.sha256
+
+      - name: Upload web artifact (for the release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-web
+          path: |
+            word-web.zip
+            word-web.zip.sha256
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist-web
+
+  deploy-pages:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: build-web
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  build-exe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MinGW cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - name: Build Word.exe (portable launcher)
+        run: |
+          cd launcher
+          x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
+          x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
+            -lshell32 -ladvapi32 -static -Wl,--nxcompat,--dynamicbase,--high-entropy-va
+          strip Word.exe || true
+          SIZE=$(stat -c%s Word.exe)
+          echo "Word.exe = $SIZE bytes"
+          # the hard requirement: one exe, under 1 MB
+          if [ "$SIZE" -ge 1048576 ]; then
+            echo "Word.exe is not under 1 MB" >&2
+            exit 1
+          fi
+          sha256sum Word.exe > Word.exe.sha256
+
+      - name: Smoke-test the PE
+        run: file launcher/Word.exe | grep -q 'PE32+ executable' || (echo 'not a valid PE' && exit 1)
+
+      - name: Upload exe artifact (for the release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: word-exe
+          path: |
+            launcher/Word.exe
+            launcher/Word.exe.sha256
+
+  release:
+    needs: [build-web, build-exe]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: artifacts
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.{0}', github.run_number) }}
+          name: Word clone — portable Word.exe + web app
+          body: |
+            **One exe. No installation. Under 1 MB.**
+
+            - `Word.exe` — portable launcher (~30 KB). Double-click it and the Word clone
+              opens in its own app window (uses the Edge browser already on your PC).
+              Requires internet — the app itself is served from this repo's GitHub Pages.
+            - `word-web.zip` — the full web app, for self-hosting or offline inspection.
+
+            Build it yourself from `launcher/word.c` (CI builds it with mingw-w64).
+          files: |
+            artifacts/Word.exe
+            artifacts/Word.exe.sha256
+            artifacts/word-web.zip
+            artifacts/word-web.zip.sha256

@@ -1,0 +1,109 @@
+name: CI
+
+# Test gate for every push: lint, typecheck across all workspaces, the unit-test
+# suite, and the web (browser) renderer build. The <1MB Windows launcher and the
+# GitHub Pages deployment are built by release.yml.
+
+on:
+  push:
+    branches: [main, 'dev_*', 'release_*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      # electron's postinstall downloads its binary on every fresh install; a
+      # cache hit skips the download (and its 5xx flakes)
+      - name: Cache electron binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/electron
+          key: electron-bin-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: electron-bin-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check dependency licenses
+        run: npm run licenses
+
+      - name: Check formatting
+        env:
+          FORMAT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            FORMAT_BASE_REF=$(git rev-parse HEAD^1)
+          fi
+          npm run format:check
+
+      - name: Check theme colors
+        run: npm run check:theme-colors
+
+      # The Docs menu bar, ribbon and right-click menu share one command table
+      - name: Check Docs commands
+        run: npm run check:docs-commands
+
+      - name: Check inline text-layout rules
+        run: npm run check:inline-rules
+
+      - name: Check page-cut readers
+        run: npm run check:page-cut-readers
+
+      - name: Check table layout rules
+        run: npm run check:table-layout-rules
+
+      - name: Check font rules
+        run: npm run check:font-rules
+
+      - name: Check font-metric provenance
+        run: npm run check:font-metrics-provenance
+
+      - name: Check generated font metrics
+        run: npm run check:generated-fonts
+
+      - name: Check Word truths coverage
+        run: npm run check:word-truths
+
+      - name: Check manual language coverage
+        run: npm run check:help-langs
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Regenerate test fixtures
+        run: npm run fixtures
+
+      - name: Check committed fixtures match the generator
+        run: git diff --exit-code -- fixtures/generated
+
+      - name: Test
+        run: npm test
+
+      - name: Build web (browser) renderer
+        run: npm run build:web
