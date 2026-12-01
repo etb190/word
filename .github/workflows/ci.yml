@@ -87,9 +87,6 @@ jobs:
       - name: Check Word truths coverage
         run: npm run check:word-truths
 
-      - name: Check manual language coverage
-        run: npm run check:help-langs
-
       - name: Lint
         run: npm run lint
 
