@@ -29,7 +29,8 @@ const localAlias: Record<string, string> = {
   'node:crypto': stubs('node-crypto.ts'),
 }
 
-/** the Electron CSP blocks remote origins; the web build needs https for AI providers */
+/** the Electron CSP blocks remote origins; the web build needs https for AI
+ *  providers plus loopback http for Word.exe's local AI bridge (127.0.0.1) */
 function relaxCspForWeb(): Plugin {
   return {
     name: 'relax-csp-for-web',
@@ -40,7 +41,10 @@ function relaxCspForWeb(): Plugin {
           `content="${csp
             .replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval'")
             .replace("img-src 'self' data: blob:", "img-src 'self' data: blob: https:")
-            .replace("connect-src 'self'", "connect-src 'self' https: wss:")
+            .replace(
+              "connect-src 'self'",
+              "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*",
+            )
             .replace("font-src 'self' data: blob:", "font-src 'self' data: blob: https:")}"`,
       )
     },
