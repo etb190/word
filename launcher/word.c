@@ -715,6 +715,58 @@ static HRESULT STDMETHODCALLTYPE envHandler_Invoke(
     return S_OK;
 }
 
+static HRESULT STDMETHODCALLTYPE permHandler_QueryInterface(
+    ICoreWebView2PermissionRequestedEventHandler *This, REFIID riid, void **ppvObject) {
+    static const IID myIID_Unknown = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    if (IsEqualGUID(riid, &myIID_Unknown) ||
+        IsEqualGUID(riid, &IID_ICoreWebView2PermissionRequestedEventHandler)) {
+        *ppvObject = This;
+        return S_OK;
+    }
+    *ppvObject = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE permHandler_AddRef(ICoreWebView2PermissionRequestedEventHandler *This) {
+    (void)This;
+    return 1;
+}
+static ULONG STDMETHODCALLTYPE permHandler_Release(ICoreWebView2PermissionRequestedEventHandler *This) {
+    (void)This;
+    return 1;
+}
+static HRESULT STDMETHODCALLTYPE permHandler_Invoke(
+    ICoreWebView2PermissionRequestedEventHandler *This, ICoreWebView2 *sender,
+    ICoreWebView2PermissionRequestedEventArgs *args) {
+    COREWEBVIEW2_PERMISSION_KIND kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+    (void)This;
+    (void)sender;
+    ICoreWebView2PermissionRequestedEventArgs_get_PermissionKind(args, &kind);
+    switch (kind) {
+        case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE:
+        case COREWEBVIEW2_PERMISSION_KIND_CAMERA:
+        case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION:
+        case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS:
+        case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ:
+            /* device/sensor capabilities a word processor has no use for */
+            ICoreWebView2PermissionRequestedEventArgs_put_State(args, COREWEBVIEW2_PERMISSION_STATE_DENY);
+            break;
+        default:
+            /* everything else — local network access (the loopback AI bridge),
+               window management, autoplay — is part of how the app works */
+            ICoreWebView2PermissionRequestedEventArgs_put_State(args, COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+            break;
+    }
+    return S_OK;
+}
+
+static CONST_VTBL struct ICoreWebView2PermissionRequestedEventHandlerVtbl g_permHandlerVtbl = {
+    permHandler_QueryInterface,
+    permHandler_AddRef,
+    permHandler_Release,
+    permHandler_Invoke,
+};
+static ICoreWebView2PermissionRequestedEventHandler g_permHandlerObj = {&g_permHandlerVtbl};
+
 static HRESULT STDMETHODCALLTYPE ctlHandler_QueryInterface(
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, REFIID riid, void **ppvObject) {
     static const IID myIID_Unknown = {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
@@ -738,6 +790,7 @@ static HRESULT STDMETHODCALLTYPE ctlHandler_Invoke(
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, HRESULT errorCode,
     ICoreWebView2Controller *createdController) {
     RECT rc;
+    EventRegistrationToken permToken;
     (void)This;
     if (SUCCEEDED(errorCode) && createdController != NULL) {
         g_controller = createdController;
@@ -746,6 +799,12 @@ static HRESULT STDMETHODCALLTYPE ctlHandler_Invoke(
         GetClientRect(g_hwnd, &rc);
         ICoreWebView2Controller_put_Bounds(g_controller, rc);
         ICoreWebView2Controller_put_IsVisible(g_controller, TRUE);
+        if (g_webview != NULL) {
+            /* newer runtimes gate the page's loopback AI-bridge requests behind
+               a local-network permission that would be denied by default: grant
+               everything that is not a device/sensor capability */
+            ICoreWebView2_add_PermissionRequested(g_webview, &g_permHandlerObj, &permToken);
+        }
         if (g_webview != NULL && g_startHtmlW != NULL) {
             ICoreWebView2_NavigateToString(g_webview, g_startHtmlW);
         }
