@@ -91,10 +91,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install windres (resource compiler)
+      - name: Install windres + its preprocessor (resource compiler)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 
       - name: Install zig cc (cross-compiler)
         run: pip install --quiet ziglang==0.14.1
