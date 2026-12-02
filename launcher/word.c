@@ -1,38 +1,37 @@
 /**
- * Word.exe — portable Word window (v4): a real app, not a browser.
+ * Word.exe — portable Word window (v5): a real app, never a browser.
  *
- * One file, zero installation, well under 1 MB. v4 adds a local AI bridge:
- * the app's AI runs on one fixed backend (NVIDIA Nemotron on NVIDIA's NIM
- * gateway), and that gateway refuses browser calls from any origin outside
- * NVIDIA's own — so this exe hosts a tiny loopback relay that the page
- * fetches instead (http://127.0.0.1:8791/v1/chat/completions, ports 8791-8799):
+ * One file, zero installation, well under 1 MB. The app runs inside the
+ * Windows WebView2 runtime (the engine Windows 10/11 itself ships with) in
+ * a genuine native window titled "Word" with its own taskbar icon — no
+ * browser window, no Edge chrome, no fallback to any browser, ever.
+ *
+ * v5 removes the last browser code paths: earlier versions launched Edge or
+ * Chrome in an --app window whenever WebView2 was slow or failed, and that
+ * degraded path kept showing the user "Microsoft Edge" instead of the app.
+ * Now every failure ends in a plain error dialog (with a link to install
+ * the WebView2 Runtime) — the app window or nothing. A slow WebView2 start
+ * also no longer triggers anything: the readiness watchdog just waits
+ * longer (30 s) and the environment is retried once on a fresh user-data
+ * folder, which recovers the common "corrupt profile after an update" case.
+ *
+ * Local AI bridge: the app's AI runs on one fixed backend (NVIDIA Nemotron
+ * on NVIDIA's NIM gateway), and that gateway refuses browser calls from any
+ * origin outside NVIDIA's own — so this exe hosts a tiny loopback relay the
+ * page fetches instead (http://127.0.0.1:8791/v1/chat/completions, ports
+ * 8791-8799):
  *
  *   - the relay injects the API key (compiled in here, never shipped in the
  *     web bundle) and streams the upstream response straight through
  *   - the page probes /ai/health once and routes AI traffic to the bridge;
  *     without the exe running, the app says AI is unavailable instead of
  *     failing on a network error
- *   - everything else is unchanged from v3, which replaced the "launch Edge
- *     in app mode" approach (v1/v2) that kept showing the user "Microsoft
- *     Edge" instead of the app they asked for: the app runs inside the
- *     Windows WebView2 runtime — the same engine Edge is built from,
- *     installed with Windows 10/11 itself
- *
- *   - a genuine native window titled "Word" with the Word icon in the
- *     taskbar; no Edge window, tabs or profile chrome, ever
- *   - the WebView2 runtime is located automatically (the loader does the
- *     same discovery the OS does); no runtime is downloaded or installed
  *   - the WebView2Loader.dll (~190 KB) is embedded in this exe as a
  *     resource and written to %LOCALAPPDATA%\Word\bin on first launch
  *   - the start page (also embedded) shows "Starting Word...", checks the
  *     connection against the app origin and opens the editor when online;
  *     offline it shows a clear error card with Try again — inside the
- *     same Word window, never a browser
- *   - if the WebView2 runtime or the loader cannot be used (very old
- *     Windows), the launcher falls back to the v2 behaviour: Edge/Chrome
- *     in a chromeless --app window on an isolated profile, then the
- *     default browser — a degraded path, not a dead end; a detached
- *     copy of this exe keeps the AI bridge alive for that session
+ *     same Word window
  *
  * Build (cross-compile from Linux CI):
  *   x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
@@ -65,11 +64,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-/* the app this launcher opens (GitHub Pages build of apps/docs renderer) */
-static const wchar_t APP_URL[] = L"https://etb190.github.io/word/";
-
-/** where the loader dll, the start page, webview data and the fallback
- *  browser profile live */
+/** where the loader dll, the start page and the WebView2 user-data folders live */
 static const wchar_t APP_DIR[] = L"Word";
 
 /** resource ids in word.rc */
@@ -115,37 +110,21 @@ static ICoreWebView2Environment *g_env = NULL;
 static ICoreWebView2Controller *g_controller = NULL;
 static ICoreWebView2 *g_webview = NULL;
 static wchar_t *g_startHtmlW = NULL; /* widened start page, process-lifetime */
-static BOOL g_fellBack = FALSE;
+
+/** the loader export, kept global so the environment can be retried from the
+ *  completion callback (a corrupt user-data folder is retried on a fresh one) */
+typedef HRESULT(STDAPICALLTYPE *CreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
+                                             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
+static CreateEnvFn g_createEnv = NULL;
+static wchar_t g_dataDir[MAX_PATH]; /* WebView2 user-data folder, may be swapped for the retry */
+static int g_envAttempts = 0;       /* 1 = first try, 2 = retry on a fresh profile */
+static BOOL g_errorShown = FALSE;   /* only one failure dialog, whatever races */
 
 static ICoreWebView2CreateCoreWebView2ControllerCompletedHandler g_controllerHandlerObj;
 static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler g_envHandlerObj;
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
-
-/** first existing file among candidates, or NULL */
-static const wchar_t *firstExisting(const wchar_t *const *candidates, int count) {
-    for (int i = 0; i < count; i++) {
-        if (GetFileAttributesW(candidates[i]) != INVALID_FILE_ATTRIBUTES) return candidates[i];
-    }
-    return NULL;
-}
-
-/** resolve msedge.exe / chrome.exe through App Paths, verified on disk */
-static BOOL resolveAppPath(const wchar_t *exe, wchar_t *out, DWORD outChars) {
-    static const HKEY roots[] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    wchar_t key[256];
-    DWORD size;
-    for (int i = 0; i < 2; i++) {
-        swprintf(key, 256, L"SOFTWARE\\Microsoft\\Windows\\App Paths\\%s", exe);
-        size = outChars * sizeof(wchar_t);
-        if (RegGetValueW(roots[i], key, NULL, RRF_RT_REG_SZ, NULL, out, &size) == ERROR_SUCCESS &&
-            out[0] != L'\0' &&
-            GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES)
-            return TRUE;
-    }
-    return FALSE;
-}
 
 /** write an embedded RCDATA resource to path; TRUE on success */
 static BOOL writeResource(int id, const wchar_t *path) {
@@ -518,162 +497,28 @@ static DWORD WINAPI bridgeThread(LPVOID arg) {
     }
 }
 
-/** keep the AI bridge alive without a window (--ai-bridge child mode) */
-static void runBridgeOnly(void) {
-    HANDLE thread = CreateThread(NULL, 0, bridgeThread, NULL, 0, NULL);
-    if (thread != NULL) CloseHandle(thread);
-    for (;;) Sleep(60000);
-}
-
 /* ------------------------------------------------------------------ */
-/* fallback: open the app in a real browser (v2 behaviour)             */
+/* hard failure: no browser fallback, just a clear error dialog        */
 
-static const wchar_t *const EDGE_PATHS[] = {
-    L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-};
-static const wchar_t *const CHROME_PATHS[] = {
-    L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    L"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-};
-
-/** collect candidate browsers (Edge first, then Chrome), returns count */
-static int findBrowsers(wchar_t browsers[][MAX_PATH], int max) {
-    int n = 0;
-    const wchar_t *found;
-    if (n < max && resolveAppPath(L"msedge.exe", browsers[n], MAX_PATH)) n++;
-    if (n < max && (found = firstExisting(EDGE_PATHS, 2)) != NULL) {
-        lstrcpynW(browsers[n++], found, MAX_PATH);
-    }
-    if (n < max && resolveAppPath(L"chrome.exe", browsers[n], MAX_PATH)) n++;
-    if (n < max && (found = firstExisting(CHROME_PATHS, 2)) != NULL) {
-        lstrcpynW(browsers[n++], found, MAX_PATH);
-    }
-    return n;
-}
-
-/** file:/// URL from an absolute Windows path; spaces and URL-meaningful
- *  characters are percent-encoded (non-ASCII is left as-is; Chromium
- *  normalizes it). Returns FALSE if the buffer is too small. */
-static BOOL fileUrlFromPath(const wchar_t *path, wchar_t *out, DWORD outChars) {
-    DWORD i = 0, o = 0;
-    if (outChars < 9) return FALSE;
-    lstrcpynW(out, L"file:///", 9);
-    o = 8;
-    for (; path[i] != L'\0'; i++) {
-        wchar_t c = path[i];
-        const wchar_t *esc = NULL;
-        if (c == L'\\') {
-            c = L'/';
-        } else if (c == L' ') {
-            esc = L"%20";
-        } else if (c == L'%') {
-            esc = L"%25";
-        } else if (c == L'&') {
-            esc = L"%26";
-        } else if (c == L'#') {
-            esc = L"%23";
-        } else if (c == L'?') {
-            esc = L"%3F";
-        } else if (c == L'"') {
-            esc = L"%22";
-        }
-        if (esc != NULL) {
-            if (o + 3 >= outChars) return FALSE;
-            lstrcpynW(out + o, esc, 4);
-            o += 3;
-        } else {
-            if (o + 1 >= outChars) return FALSE;
-            out[o++] = c;
-        }
-    }
-    out[o] = L'\0';
-    return TRUE;
-}
-
-/** last resort when WebView2 is unusable: Edge/Chrome in a chromeless app
- *  window on an isolated profile, else the default browser */
-static void fallbackToBrowser(void) {
-    wchar_t browsers[4][MAX_PATH];
-    int count, i;
-    wchar_t base[MAX_PATH];
-    wchar_t appDir[MAX_PATH];
-    wchar_t startPage[MAX_PATH];
-    wchar_t profileDir[MAX_PATH];
-    wchar_t startUrl[MAX_PATH * 4 + 16];
-    BOOL haveStart = FALSE;
-
-    if (g_fellBack) return;
-    g_fellBack = TRUE;
-
-    /* this process exits after handing off to the browser; a detached copy
-       keeps the AI bridge alive for the session (the web app probes for it) */
-    {
-        wchar_t self[MAX_PATH];
-        wchar_t bridgeCmd[MAX_PATH + 32];
-        STARTUPINFOW bsi;
-        PROCESS_INFORMATION bpi;
-        if (GetModuleFileNameW(NULL, self, MAX_PATH) > 0) {
-            swprintf(bridgeCmd, MAX_PATH + 32, L"\"%s\" --ai-bridge", self);
-            ZeroMemory(&bsi, sizeof bsi);
-            bsi.cb = sizeof bsi;
-            ZeroMemory(&bpi, sizeof bpi);
-            if (CreateProcessW(NULL, bridgeCmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL,
-                               &bsi, &bpi)) {
-                CloseHandle(bpi.hThread);
-                CloseHandle(bpi.hProcess);
-            }
-        }
-    }
-
-    count = findBrowsers(browsers, 4);
-
-    if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK) {
-        swprintf(appDir, MAX_PATH, L"%s\\%s", base, APP_DIR);
-        CreateDirectoryW(appDir, NULL);
-        swprintf(startPage, MAX_PATH, L"%s\\start.html", appDir);
-        swprintf(profileDir, MAX_PATH, L"%s\\%s\\ShellProfile", base, APP_DIR);
-        haveStart = writeResource(RES_START_PAGE, startPage);
-    }
-
-    if (haveStart && !fileUrlFromPath(startPage, startUrl, MAX_PATH * 4 + 16)) {
-        haveStart = FALSE;
-    }
-    if (!haveStart) {
-        lstrcpynW(startUrl, APP_URL, MAX_PATH * 4 + 16);
-    }
-
-    for (i = 0; i < count; i++) {
-        wchar_t cmdline[2100];
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        if (haveStart) {
-            swprintf(cmdline, 2100,
-                     L"\"%s\" --user-data-dir=\"%s\" --no-first-run "
-                     L"--no-default-browser-check --disable-session-crashed-bubble "
-                     L"--disable-sync --window-size=%d,%d --app=%s",
-                     browsers[i], profileDir, WIN_W, WIN_H, startUrl);
-        } else {
-            swprintf(cmdline, 2100, L"\"%s\" --app=%s", browsers[i], startUrl);
-        }
-        ZeroMemory(&si, sizeof(si));
-        si.cb = sizeof(si);
-        ZeroMemory(&pi, sizeof(pi));
-        if (CreateProcessW(browsers[i], cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            return;
-        }
-    }
-
-    /* no usable browser found either — at least explain why nothing opened */
-    if (count == 0) {
-        MessageBoxW(NULL,
-                    L"Word could not start: no suitable browser engine was found.\n\n"
-                    L"Update Microsoft Edge (or install the WebView2 Runtime from\n"
-                    L"https://developer.microsoft.com/microsoft-edge/webview2/) and\n"
-                    L"run Word again.",
-                    L"Word", MB_OK | MB_ICONWARNING);
+/** Shown when the WebView2 runtime or the loader cannot be used at all.
+ *  There is no browser fallback in this build by design: Word opens in its
+ *  own app window or it does not open. OK opens the official runtime
+ *  download page (a user-initiated action, only on a broken machine);
+ *  Cancel just closes. */
+static void showRuntimeError(void) {
+    int choice;
+    if (g_errorShown) return;
+    g_errorShown = TRUE;
+    choice = MessageBoxW(NULL,
+                         L"Word could not open its app window because the Windows "
+                         L"WebView2 Runtime is missing or not working.\n\n"
+                         L"Click OK to get the free WebView2 Runtime from microsoft.com, "
+                         L"then run Word again. Word never opens a web browser on its own.",
+                         L"Word", MB_OKCANCEL | MB_ICONWARNING);
+    if (choice == IDOK) {
+        ShellExecuteW(NULL, L"open",
+                      L"https://developer.microsoft.com/microsoft-edge/webview2/", NULL, NULL,
+                      SW_SHOWNORMAL);
     }
 }
 
@@ -709,8 +554,21 @@ static HRESULT STDMETHODCALLTYPE envHandler_Invoke(
         ICoreWebView2Environment_CreateCoreWebView2Controller(g_env, g_hwnd,
                                                               &g_controllerHandlerObj);
     } else {
-        fallbackToBrowser();
-        PostQuitMessage(2);
+        /* environment creation failed (missing runtime, corrupt profile):
+           retry once on a fresh user-data folder, then tell the user — no
+           browser hand-off exists in this build */
+        if (g_createEnv != NULL && g_envAttempts == 1) {
+            wchar_t base[MAX_PATH];
+            g_envAttempts = 2;
+            if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK) {
+                swprintf(g_dataDir, MAX_PATH, L"%s\\%s\\WebData2", base, APP_DIR);
+                CreateDirectoryW(g_dataDir, NULL);
+            }
+            g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
+        } else {
+            showRuntimeError();
+            PostQuitMessage(2);
+        }
     }
     return S_OK;
 }
@@ -813,7 +671,7 @@ static HRESULT STDMETHODCALLTYPE ctlHandler_Invoke(
         UpdateWindow(g_hwnd);
         ICoreWebView2Controller_MoveFocus(g_controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     } else {
-        fallbackToBrowser();
+        showRuntimeError();
         PostQuitMessage(2);
     }
     return S_OK;
@@ -849,9 +707,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return 0;
         case WM_TIMER:
-            /* the runtime never reported back (hung/blocked): browser path */
+            /* the runtime never reported back (hung or blocked): tell the
+               user and exit — a browser hand-off no longer exists */
             if (wParam == 1 && g_controller == NULL) {
-                fallbackToBrowser();
+                showRuntimeError();
                 DestroyWindow(hwnd);
             }
             return 0;
@@ -887,21 +746,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     wchar_t binDir[MAX_PATH];
     wchar_t dataDir[MAX_PATH];
     wchar_t loaderPath[MAX_PATH];
-    wchar_t startPagePath[MAX_PATH];
     HRSRC res;
     HGLOBAL handle;
     const char *htmlBytes;
     DWORD htmlSize;
-    typedef HRESULT(STDAPICALLTYPE *CreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
-                                                 ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
-    CreateEnvFn createEnv = NULL;
     HMODULE loaderMod = NULL;
     int x, y, w, h;
     MSG msg;
     BOOL haveDirs;
-    int argcW = 0;
-    LPWSTR *argvW;
-    int ai;
 
     (void)hPrev;
     (void)pCmdLine;
@@ -910,20 +762,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    /* child mode: serve the AI bridge only, no window (used by the browser
-       fallback so AI keeps working after this process hands off) */
-    argvW = CommandLineToArgvW(GetCommandLineW(), &argcW);
-    if (argvW != NULL) {
-        for (ai = 1; ai < argcW; ai++) {
-            if (lstrcmpW(argvW[ai], L"--ai-bridge") == 0) {
-                LocalFree(argvW);
-                runBridgeOnly();
-                return 0;
-            }
-        }
-        LocalFree(argvW);
-    }
-
     /* the local AI bridge runs for the whole process lifetime; the web app
        inside the WebView2 window probes it and routes AI calls through it */
     {
@@ -931,19 +769,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
         if (bridge != NULL) CloseHandle(bridge);
     }
 
-    /* %LOCALAPPDATA%\Word\{bin, WebData}: loader dll + start page + web data */
+    /* %LOCALAPPDATA%\Word\{bin, WebData}: loader dll + WebView2 user data */
     haveDirs = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK;
     if (haveDirs) {
         swprintf(appDir, MAX_PATH, L"%s\\%s", base, APP_DIR);
         swprintf(binDir, MAX_PATH, L"%s\\bin", appDir);
         swprintf(dataDir, MAX_PATH, L"%s\\WebData", appDir);
         swprintf(loaderPath, MAX_PATH, L"%s\\WebView2Loader.dll", binDir);
-        swprintf(startPagePath, MAX_PATH, L"%s\\start.html", appDir);
         CreateDirectoryW(appDir, NULL);
         CreateDirectoryW(binDir, NULL);
         CreateDirectoryW(dataDir, NULL);
         writeResource(RES_LOADER_DLL, loaderPath);
-        writeResource(RES_START_PAGE, startPagePath);
+        lstrcpynW(g_dataDir, dataDir, MAX_PATH);
     }
 
     /* widen the embedded start page for NavigateToString */
@@ -960,7 +797,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     /* load the embedded loader dll and its one export */
     if (haveDirs) loaderMod = LoadLibraryW(loaderPath);
     if (loaderMod != NULL) {
-        createEnv = (CreateEnvFn)(void *)GetProcAddress(loaderMod, "CreateCoreWebView2EnvironmentWithOptions");
+        g_createEnv =
+            (CreateEnvFn)(void *)GetProcAddress(loaderMod, "CreateCoreWebView2EnvironmentWithOptions");
     }
 
     /* the window (created hidden; shown once the webview is ready) */
@@ -975,7 +813,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     wc.lpszClassName = L"Word";
     if (!RegisterClassExW(&wc)) {
-        fallbackToBrowser();
+        MessageBoxW(NULL, L"Word could not start: window registration failed.", L"Word",
+                    MB_OK | MB_ICONERROR);
         return 0;
     }
 
@@ -994,17 +833,19 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     g_hwnd = CreateWindowExW(0, L"Word", L"Word", WS_OVERLAPPEDWINDOW, x, y, w, h,
                              NULL, NULL, hInst, NULL);
     if (g_hwnd == NULL) {
-        fallbackToBrowser();
+        MessageBoxW(NULL, L"Word could not start: the app window could not be created.", L"Word",
+                    MB_OK | MB_ICONERROR);
         return 0;
     }
-    SetTimer(g_hwnd, 1, 15000, NULL);
+    SetTimer(g_hwnd, 1, 30000, NULL);
 
-    if (createEnv == NULL) {
-        /* loader/runtime unusable: Edge/Chrome app window instead */
-        fallbackToBrowser();
+    if (g_createEnv == NULL) {
+        /* the loader dll could not be used: plain error dialog, never a browser */
+        showRuntimeError();
         DestroyWindow(g_hwnd);
     } else {
-        createEnv(NULL, haveDirs ? dataDir : NULL, NULL, &g_envHandlerObj);
+        g_envAttempts = 1;
+        g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
     }
 
     /* callbacks arrive while this pumps; WM_DESTROY ends the loop */

@@ -153,7 +153,7 @@ jobs:
           body: |
             **One exe. No installation. Under 1 MB. A real app window — with AI built in.**
 
-            - `Word.exe` (~75 KB) — double-click it and a native Word window
+            - `Word.exe` (~290 KB) — double-click it and a native Word window
               opens (its own window, its own taskbar icon — not a browser).
               It hosts the editor with the WebView2 engine that ships with
               Windows 10/11, and runs a local AI engine that the editor talks
@@ -175,12 +175,13 @@ jobs:
 
             If you see *"Word could not reach the internet"*, the machine is
             offline or something (VPN/proxy/firewall) blocks
-            `etb190.github.io` — click **Try again**, or use the
-            "open the app in your browser" link on that screen.
+            `etb190.github.io` — click **Try again** once you are back online.
 
-            On very old Windows (no WebView2 runtime, no Edge) the exe falls
-            back to opening the app in a chromeless browser window instead;
-            a small background copy of the exe keeps the AI engine running.
+            Word never opens a web browser — there is no browser fallback in
+            this build at all. In the rare case the WebView2 Runtime itself is
+            unusable, Word retries once on a fresh profile and, if that still
+            fails, shows a plain error dialog with the link to install the
+            free WebView2 Runtime.
 
             Build it yourself from `launcher/word.c` (CI builds it with mingw-w64).
           files: |
