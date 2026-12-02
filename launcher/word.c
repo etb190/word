@@ -6,16 +6,29 @@
  * a genuine native window titled "Word" with its own taskbar icon — no
  * browser window, no Edge chrome, no fallback to any browser, ever.
  *
- * v7 fixes the one-time self-setup: Microsoft retired the fwlink that v6
+ * v7 fixed the one-time self-setup: Microsoft retired the fwlink that v6
  * used, so the bootstrapper download silently turned into a Bing HTML page
  * and every setup failed. The setup now downloads Microsoft's full offline
  * Evergreen installer directly (hash-pinned to the official checksum, with
  * the right build per Windows version: the current runtime on Windows 10+,
  * runtime 109 on Windows 7/8.1), verifies it byte-for-byte, installs it
  * silently (Microsoft's visible installer UI as fallback, UAC when the
- * machine needs admin) and then simply opens. Nothing browser-shaped exists
- * in this build: every remaining failure ends in a plain error dialog with
- * Retry that reports the exact stage and error code.
+ * machine needs admin) and then simply opens.
+ *
+ * v8 makes every remaining failure self-diagnosing and more survivable:
+ *   - the installer matches the machine's architecture (x64 / ARM64), and
+ *     installer exit codes 3010/1641 ("success, reboot pending") count as
+ *     success instead of failure
+ *   - after installing, Word waits for the runtime to actually register
+ *     (up to 15 s) before starting, so slow installs no longer look broken
+ *   - every failure dialog carries a build stamp plus exact stage, error
+ *     code, Windows version, architecture, registry runtime state and any
+ *     EdgeUpdate policy that blocks installs - a screenshot is enough to
+ *     diagnose a machine remotely
+ *   - a broken or blocked loader file (%LOCALAPPDATA%\Word\bin) is its own
+ *     stage and is re-materialized on Retry instead of dead-ending
+ * Nothing browser-shaped exists in this build: every remaining failure ends
+ * in a plain error dialog with Retry. No browser is ever opened.
  *
  * Local AI bridge: the app's AI runs on one fixed backend (NVIDIA Nemotron
  * on NVIDIA's NIM gateway), and that gateway refuses browser calls from any
@@ -50,6 +63,17 @@
 #define _UNICODE
 #endif
 
+/* registry diagnostics use RegGetValueW (Vista+); every supported target
+   (Win7+) has it, but the headers only declare it when this is set */
+#ifdef _WIN32_WINNT
+#undef _WIN32_WINNT
+#endif
+#define _WIN32_WINNT 0x0601
+#ifdef WINVER
+#undef WINVER
+#endif
+#define WINVER 0x0601
+
 #define COBJMACROS
 #define CINTERFACE
 
@@ -67,6 +91,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 /* older mingw headers may not carry the TLS 1.2 flag */
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
@@ -119,20 +144,32 @@ static const wchar_t NVIDIA_CHAT_PATH[] = L"/v1/chat/completions";
 /* one-time runtime setup (v6): Word installs its own WebView2 runtime */
 
 /* Microsoft's own offline Evergreen installers, pinned to the official
- * checksums (Windows 10+ build from the winget manifest, Windows 7/8.1
- * build from the Update Catalog). The old fwlink bootstrapper now redirects
- * to bing.com — which is why v6 setups failed everywhere — these direct
- * URLs are what Microsoft itself ships. */
-static const wchar_t WVR_URL_WIN10[] =
+ * checksums (x64 and ARM64 from Microsoft's own winget manifest for the
+ * current runtime, Windows 7/8.1 x64 build from the Update Catalog). The
+ * old fwlink bootstrapper now redirects to bing.com — which is why v6
+ * setups failed everywhere — these direct URLs are what Microsoft itself
+ * ships. The x64 installer is verified byte-for-byte to be the exact file
+ * Microsoft publishes today (hash confirmed against the downloaded file).
+ * Each GUID URL serves one immutable build, so a pin cannot rot silently:
+ * a mismatch is reported as its own failure stage. */
+static const wchar_t WVR_URL_X64[] =
     L"https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/"
     L"63f7af19-5d22-43ab-af18-239a7b23b84c/MicrosoftEdgeWebView2RuntimeInstallerX64.exe";
-static const char WVR_SHA_WIN10[] =
+static const char WVR_SHA_X64[] =
     "47BC51387AFF95C1275CE38CFBBB5FBAB99B43B33214049877BBCDBCC7A970D5";
+static const wchar_t WVR_URL_ARM64[] =
+    L"https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/"
+    L"316cbab7-6ae8-4e78-adc2-3ea328af117b/MicrosoftEdgeWebView2RuntimeInstallerARM64.exe";
+static const char WVR_SHA_ARM64[] =
+    "466691372C76A980D1803F2360906835443D2A65438D0F7B2F0D4A66CB2375AD";
 static const wchar_t WVR_URL_WIN7[] =
     L"https://catalog.s.download.windowsupdate.com/c/msdownload/update/software/updt/2023/09/"
     L"microsoftedgestandaloneinstallerx64_1c890b4b8dd6b7c93da98ebdc08ecdc5e30e50cb.exe";
 static const char WVR_SHA_WIN7[] =
     "EAC95C8095EC5F9971EADE9827D8FB67FD251F5C16E702B5312D31067E39119B";
+
+/** the runtime's EdgeUpdate product GUID, used for registry diagnostics */
+static const wchar_t WVR_GUID[] = L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 
 /** the installer file lands here (deleted again after a successful install) */
 static const wchar_t SETUP_EXE[] = L"WebView2RuntimeInstaller.exe";
@@ -147,8 +184,67 @@ static const wchar_t SETUP_EXE[] = L"WebView2RuntimeInstaller.exe";
 #define SETUP_FAIL_DOWNLOAD 1
 #define SETUP_FAIL_VERIFY 2
 #define SETUP_FAIL_INSTALL 3
+#define SETUP_FAIL_LOADER 4
+#define SETUP_FAIL_ENV 5
+#define SETUP_FAIL_NOSUPPORT 6
 static int g_failStage = 0;
 static DWORD g_failCode = 0;
+static HRESULT g_envHr = 0;   /* HRESULT behind a WebView2 callback failure */
+static BOOL g_envTimeout = FALSE; /* the 30 s watchdog fired */
+static unsigned g_attempt = 0;
+
+/* diagnostics shown in every failure dialog: a screenshot of it is enough
+ * to tell exactly which build failed where and why on a given machine */
+static wchar_t g_diag[1024];
+static wchar_t g_build[64];               /* __DATE__ __TIME__ of this exe */
+static wchar_t g_osVer[96];               /* real Windows version (RtlGetVersion) */
+static const wchar_t *g_archName = L"x64";
+static DWORD g_archId = 9;                /* GetNativeSystemInfo arch */
+static wchar_t g_regMachine[80] = L"none";  /* per-machine runtime pv */
+static wchar_t g_regUser[80] = L"none";     /* per-user runtime pv */
+static BOOL g_policyBlock = FALSE;        /* DoNotUpdateToEdgeWithChromium */
+static DWORD g_loaderErr = 0;             /* LoadLibrary failure code */
+
+/** append one line to the running diagnostics text (best effort, bounded) */
+static void diagf(const wchar_t *fmt, ...) {
+    va_list ap;
+    size_t len;
+    int n;
+    len = wcslen(g_diag);
+    if (len >= 1000) return;
+    va_start(ap, fmt);
+    n = _vsnwprintf(g_diag + len, 1023 - len, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        /* truncated: close the buffer where it stopped */
+        len = 1000;
+        g_diag[len] = L'.';
+        g_diag[len + 1] = L'\0';
+        return;
+    }
+    len = wcslen(g_diag);
+    if (len > 0 && g_diag[len - 1] != L'\n' && len < 1022) {
+        g_diag[len] = L'\n';
+        g_diag[len + 1] = L'\0';
+    }
+}
+
+/** append a formatted fragment to a bounded text buffer (for the dialog) */
+static void appf(wchar_t *buf, size_t cap, size_t *off, const wchar_t *fmt, ...) {
+    va_list ap;
+    int n;
+    if (*off + 1 >= cap) return;
+    va_start(ap, fmt);
+    n = _vsnwprintf(buf + *off, cap - *off - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        *off = cap - 1;
+    } else {
+        *off += (size_t)n;
+        if (*off > cap - 1) *off = cap - 1;
+    }
+    buf[*off] = L'\0';
+}
 
 #define STATUS_MAX 384
 static wchar_t g_statusText[STATUS_MAX]; /* drawn in the window until the editor covers it */
@@ -187,8 +283,197 @@ static BOOL g_errorShown = FALSE;   /* only one failure dialog, whatever races *
 static ICoreWebView2CreateCoreWebView2ControllerCompletedHandler g_controllerHandlerObj;
 static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler g_envHandlerObj;
 
+/** the embedded WebView2Loader.dll module (kept global so setup and the
+ *  failure dialog can re-check what Windows reports about the runtime) */
+static HMODULE g_loaderMod = NULL;
+static wchar_t g_loaderPath[MAX_PATH]; /* where the loader dll was written */
+
 /* ------------------------------------------------------------------ */
-/* small helpers                                                       */
+/* environment diagnostics: what Windows itself says about the machine */
+
+/** ask the loader (and therefore Windows) for the usable runtime version;
+ *  TRUE when a runtime is installed and usable right now */
+static BOOL runtimeVersionText(wchar_t *out, DWORD cap) {
+    typedef HRESULT(STDAPICALLTYPE *GetVersionFn)(PCWSTR, LPWSTR *);
+    GetVersionFn getVer;
+    LPWSTR version = NULL;
+    BOOL present = FALSE;
+
+    if (out != NULL && cap > 0) out[0] = L'\0';
+    if (g_loaderMod == NULL) return FALSE;
+    getVer = (GetVersionFn)(void *)GetProcAddress(
+        g_loaderMod, "GetAvailableCoreWebView2BrowserVersionString");
+    if (getVer == NULL) return FALSE;
+    if (SUCCEEDED(getVer(NULL, &version)) && version != NULL && version[0] != L'\0') {
+        present = TRUE;
+        if (out != NULL && cap > 0) lstrcpynW(out, version, (int)cap);
+    }
+    if (version != NULL) CoTaskMemFree(version);
+    return present;
+}
+
+/** TRUE when Windows is 10 or newer (runtime 109 is the last one for 7/8.1);
+ *  also records the true (manifest-independent) version for the dialog */
+static BOOL windowsAtLeast10(void) {
+    typedef struct {
+        ULONG size;
+        ULONG major;
+        ULONG minor;
+        ULONG build;
+        ULONG platform;
+        wchar_t csd[128];
+    } OsInfo;
+    typedef LONG(WINAPI *RtlGetVersionFn)(OsInfo *);
+    RtlGetVersionFn fn;
+    OsInfo info;
+
+    fn = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (fn == NULL) {
+        lstrcpynW(g_osVer, L"Windows (version unknown)", 96);
+        return TRUE; /* assume a modern Windows */
+    }
+    ZeroMemory(&info, sizeof info);
+    info.size = sizeof info;
+    if (fn(&info) != 0) {
+        lstrcpynW(g_osVer, L"Windows (version unknown)", 96);
+        return TRUE;
+    }
+    swprintf(g_osVer, 96, L"Windows %lu.%lu build %lu", (unsigned long)info.major,
+             (unsigned long)info.minor, (unsigned long)info.build);
+    return info.major >= 10;
+}
+
+/** remember the real CPU architecture (x64 exe, but may run under emulation) */
+static void detectArch(void) {
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    g_archId = si.wProcessorArchitecture;
+    switch (g_archId) {
+        case PROCESSOR_ARCHITECTURE_AMD64: g_archName = L"x64"; break;
+        case PROCESSOR_ARCHITECTURE_ARM64: g_archName = L"ARM64"; break;
+        case PROCESSOR_ARCHITECTURE_INTEL: g_archName = L"x86"; break;
+        case PROCESSOR_ARCHITECTURE_IA64: g_archName = L"Itanium"; break;
+        default: g_archName = L"unknown"; break;
+    }
+}
+
+/** read what the EdgeUpdate registry says about installed runtimes and any
+ *  policy that blocks installing/updating the WebView2 runtime; these keys
+ *  are what Microsoft documents for exactly this purpose */
+static void readRuntimeRegistry(void) {
+    wchar_t sub[160];
+    wchar_t pv[80];
+    DWORD cb;
+    DWORD policy = 0, cbPolicy = sizeof policy;
+    BOOL haveMachine = FALSE, haveUser = FALSE;
+
+    /* per-machine: the runtime registers under the 32-bit node on x64 Windows */
+    swprintf(sub, 160, L"SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\%s", WVR_GUID);
+    cb = sizeof pv;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, sub, L"pv", RRF_RT_REG_SZ, NULL, pv, &cb) == ERROR_SUCCESS &&
+        pv[0] != L'\0' && lstrcmpW(pv, L"0.0.0.0") != 0) {
+        lstrcpynW(g_regMachine, pv, 80);
+        haveMachine = TRUE;
+    }
+    if (!haveMachine) {
+        swprintf(sub, 160, L"SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\%s", WVR_GUID);
+        cb = sizeof pv;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, sub, L"pv", RRF_RT_REG_SZ, NULL, pv, &cb) ==
+                ERROR_SUCCESS &&
+            pv[0] != L'\0' && lstrcmpW(pv, L"0.0.0.0") != 0) {
+            lstrcpynW(g_regMachine, pv, 80);
+            haveMachine = TRUE;
+        }
+    }
+    if (!haveMachine) lstrcpynW(g_regMachine, L"none", 80);
+
+    /* per-user installs register under HKCU */
+    swprintf(sub, 160, L"Software\\Microsoft\\EdgeUpdate\\Clients\\%s", WVR_GUID);
+    cb = sizeof pv;
+    if (RegGetValueW(HKEY_CURRENT_USER, sub, L"pv", RRF_RT_REG_SZ, NULL, pv, &cb) == ERROR_SUCCESS &&
+        pv[0] != L'\0' && lstrcmpW(pv, L"0.0.0.0") != 0) {
+        lstrcpynW(g_regUser, pv, 80);
+        haveUser = TRUE;
+    }
+    if (!haveUser) lstrcpynW(g_regUser, L"none", 80);
+
+    /* policy: group policy can forbid installing/updating Edge + WebView2 */
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\EdgeUpdate",
+                     L"DoNotUpdateToEdgeWithChromium", RRF_RT_REG_DWORD, NULL, &policy,
+                     &cbPolicy) == ERROR_SUCCESS &&
+        policy == 1) {
+        g_policyBlock = TRUE;
+    }
+    cbPolicy = sizeof policy;
+    if (!g_policyBlock &&
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\EdgeUpdate",
+                     L"DoNotUpdateToEdgeWithChromium", RRF_RT_REG_DWORD, NULL, &policy,
+                     &cbPolicy) == ERROR_SUCCESS &&
+        policy == 1) {
+        g_policyBlock = TRUE;
+    }
+}
+
+/** a human hint for the installer exit codes that actually occur in the wild */
+static const wchar_t *installerHint(DWORD code) {
+    switch (code) {
+        case 216: /* ERROR_EXE_MACHINE_TYPE_MISMATCH */
+            return L"The installer does not match this Windows architecture.";
+        case 1223: /* ERROR_CANCELLED */
+            return L"The Windows permission prompt (UAC) was declined or never confirmed.";
+        case 740: /* ERROR_ELEVATION_REQUIRED */
+            return L"Admin approval is required; approve the prompt once.";
+        case 1168: /* ERROR_NOT_FOUND, common EdgeUpdate failure */
+            return L"Microsoft's EdgeUpdate service could not process the install; a Windows "
+                    L"restart often clears this.";
+        case 1602:
+            return L"The installer was cancelled inside Windows Installer.";
+        case 1603:
+            return L"Windows Installer refused the install (disk space or permissions).";
+        case 87:
+            return L"The installer rejected the command line.";
+        default:
+            return L"";
+    }
+}
+
+/** write an embedded RCDATA resource to path; TRUE on success */
+static BOOL writeResource(int id, const wchar_t *path);
+
+/** write the embedded loader dll to %LOCALAPPDATA%\Word\bin and load it;
+ *  sets g_createEnv on success. Called at startup and re-run on every
+ *  Retry, so an AV-quarantined or truncated file can heal itself. */
+static BOOL ensureLoader(void) {
+    DWORD err;
+
+    g_loaderErr = 0;
+    if (g_loaderPath[0] == L'\0') return FALSE;
+    if (g_loaderMod != NULL) {
+        /* already loaded from an earlier attempt */
+        if (g_createEnv != NULL) return TRUE;
+        FreeLibrary(g_loaderMod);
+        g_loaderMod = NULL;
+    }
+    writeResource(RES_LOADER_DLL, g_loaderPath);
+    g_loaderMod = LoadLibraryW(g_loaderPath);
+    if (g_loaderMod == NULL) {
+        err = GetLastError();
+        g_loaderErr = err ? err : (DWORD)-1;
+        diagf(L"loader: LoadLibrary failed (error %lu)", (unsigned long)g_loaderErr);
+        return FALSE;
+    }
+    g_createEnv = (CreateEnvFn)(void *)GetProcAddress(
+        g_loaderMod, "CreateCoreWebView2EnvironmentWithOptions");
+    if (g_createEnv == NULL) {
+        diagf(L"loader: missing CreateCoreWebView2EnvironmentWithOptions export");
+        g_loaderErr = (DWORD)127;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ */
+/* hard failure: no browser fallback, just a clear error dialog        */
 
 /** write an embedded RCDATA resource to path; TRUE on success */
 static BOOL writeResource(int id, const wchar_t *path) {
@@ -569,42 +854,93 @@ static DWORD WINAPI bridgeThread(LPVOID arg) {
  *  There is no browser fallback in this build by design — Word opens in its
  *  own app window or it does not open, and nothing here opens a browser
  *  either (v5's OK button did: that link is gone). Returns TRUE when the
- *  user chose Retry — the setup + start sequence then runs again. */
+ *  user chose Retry — the setup + start sequence then runs again.
+ *
+ *  The dialog is fully self-diagnosing: build stamp, failure stage, error
+ *  code, Windows version, architecture, registry runtime state, blocking
+ *  policies and a running log of the setup steps. One screenshot of this
+ *  dialog is enough to tell any machine's story. */
 static BOOL showRuntimeError(void) {
-    static wchar_t text[512];
+    static wchar_t text[2048];
+    static wchar_t title[96];
+    wchar_t ver[80];
+    size_t off = 0;
     int choice;
+    BOOL haveVer;
+
     if (g_errorShown) return FALSE;
     g_errorShown = TRUE;
-    if (g_failStage == SETUP_FAIL_DOWNLOAD) {
-        swprintf(text, 512,
-                 L"Word could not open its app window because the Windows component it needs "
-                 L"(WebView2 Runtime) is missing, and the one-time download failed (error 0x%08X).\n\n"
-                 L"Check your internet connection and click Retry, or Cancel to close Word. "
-                 L"Word never opens a web browser.",
-                 g_failCode);
-    } else if (g_failStage == SETUP_FAIL_VERIFY) {
-        lstrcpynW(text,
-                  L"Word could not open its app window because the Windows component it needs "
-                  L"(WebView2 Runtime) is missing, and the downloaded installer did not match "
-                  L"Microsoft's official checksum.\n\nClick Retry to download it again, or Cancel to "
-                  L"close Word. Word never opens a web browser.",
-                  512);
-    } else if (g_failStage == SETUP_FAIL_INSTALL) {
-        swprintf(text, 512,
-                 L"Word could not open its app window because the Windows component it needs "
-                 L"(WebView2 Runtime) is missing, and installing it failed (exit code 0x%08X).\n\n"
-                 L"If Windows asked for permission and was declined, an administrator has to approve "
-                 L"it once. Click Retry to try again, or Cancel to close Word. Word never opens a "
-                 L"web browser.",
-                 g_failCode);
-    } else {
-        lstrcpynW(text,
-                  L"Word could not open its app window because the Windows component it needs "
-                  L"(WebView2 Runtime) is missing or not working.\n\nClick Retry to set it up, or "
-                  L"Cancel to close Word. Word never opens a web browser.",
-                  512);
+    swprintf(title, 96, L"Word - setup problem (build %s)", g_build);
+    haveVer = runtimeVersionText(ver, 80);
+
+    appf(text, 2048, &off,
+         L"Word cannot open its document window yet: the Windows component it needs "
+         L"(Microsoft's WebView2 Runtime) is not working, and one-time setup could not "
+         L"fix it.\n\n");
+    switch (g_failStage) {
+        case SETUP_FAIL_DOWNLOAD:
+            appf(text, 2048, &off,
+                 L"Stage: downloading Microsoft's installer failed (error 0x%08X).\n"
+                 L"Likely cause: a network, proxy or security program is blocking the "
+                 L"download - see the host in the details below.\n",
+                 (unsigned)g_failCode);
+            break;
+        case SETUP_FAIL_VERIFY:
+            appf(text, 2048, &off,
+                 L"Stage: the downloaded installer did not match Microsoft's official "
+                 L"checksum, so Word refused to run it.\n"
+                 L"Likely cause: a security program altered or truncated the download. "
+                 L"Retry usually fixes this.\n");
+            break;
+        case SETUP_FAIL_INSTALL:
+            appf(text, 2048, &off,
+                 L"Stage: Microsoft's installer failed (exit code 0x%08X).%s%s\n",
+                 (unsigned)g_failCode, installerHint(g_failCode)[0] ? L" " : L"",
+                 installerHint(g_failCode));
+            break;
+        case SETUP_FAIL_LOADER:
+            appf(text, 2048, &off,
+                 L"Stage: Word's own helper file (%%LOCALAPPDATA%%\\Word\\bin\\WebView2Loader.dll) "
+                 L"could not be written or loaded (error %lu).\n"
+                 L"Likely cause: antivirus is blocking new files there. Allow Word, then Retry.\n",
+                 (unsigned long)g_loaderErr);
+            break;
+        case SETUP_FAIL_ENV:
+            appf(text, 2048, &off,
+                 g_envTimeout ? L"Stage: the WebView2 runtime is installed but did not respond "
+                                L"within 30 seconds.\n"
+                              : L"Stage: the WebView2 runtime is installed but could not be "
+                                L"started (error 0x%08X).\n",
+                 (unsigned)g_envHr);
+            appf(text, 2048, &off,
+                 L"Likely cause: a damaged runtime or profile. Repairing 'Microsoft Edge "
+                 L"WebView2 Runtime' in Settings > Apps fixes this.\n");
+            break;
+        case SETUP_FAIL_NOSUPPORT:
+            appf(text, 2048, &off,
+                 L"Stage: this build of Word has no installer for %s on %s.\n",
+                 g_archName, g_osVer);
+            break;
+        default:
+            appf(text, 2048, &off,
+                 L"Stage: WebView2 was reported missing or unusable (error 0x%08X).\n",
+                 (unsigned)g_failCode);
+            break;
     }
-    choice = MessageBoxW(NULL, text, L"Word", MB_RETRYCANCEL | MB_ICONWARNING);
+
+    if (g_diag[0] != L'\0') appf(text, 2048, &off, L"\n%s", g_diag);
+    appf(text, 2048, &off, L"\nDetails: %s, %s process. ", g_osVer, g_archName);
+    appf(text, 2048, &off, haveVer ? L"Runtime usable: %s. " : L"Runtime usable: none. ", ver);
+    appf(text, 2048, &off, L"Registry runtime: machine %s, user %s. ", g_regMachine, g_regUser);
+    if (g_policyBlock)
+        appf(text, 2048, &off,
+             L"A group policy (DoNotUpdateToEdgeWithChromium) blocks installing the WebView2 "
+             L"runtime on this machine. ");
+    appf(text, 2048, &off,
+         L"\n\nClick Retry to run setup again, or Cancel to close Word. Word never opens a "
+         L"web browser.");
+
+    choice = MessageBoxW(NULL, text, title, MB_RETRYCANCEL | MB_ICONWARNING);
     if (choice == IDRETRY) {
         g_errorShown = FALSE;
         PostMessage(g_hwnd, WM_APP_SETUP_RETRY, 0, 0);
@@ -617,41 +953,8 @@ static BOOL showRuntimeError(void) {
 /* one-time setup: fetch + install the WebView2 runtime, then start    */
 
 /** TRUE when a WebView2 runtime is installed and usable right now */
-static BOOL webView2RuntimePresent(HMODULE loaderMod) {
-    typedef HRESULT(STDAPICALLTYPE *GetVersionFn)(PCWSTR, LPWSTR *);
-    GetVersionFn getVer;
-    LPWSTR version = NULL;
-    BOOL present = FALSE;
-
-    if (loaderMod == NULL) return FALSE;
-    getVer = (GetVersionFn)(void *)GetProcAddress(
-        loaderMod, "GetAvailableCoreWebView2BrowserVersionString");
-    if (getVer == NULL) return FALSE;
-    if (SUCCEEDED(getVer(NULL, &version)) && version != NULL && version[0] != L'\0') present = TRUE;
-    if (version != NULL) CoTaskMemFree(version);
-    return present;
-}
-
-/** TRUE when Windows is 10 or newer (runtime 109 is the last one for 7/8.1) */
-static BOOL windowsAtLeast10(void) {
-    typedef struct {
-        ULONG size;
-        ULONG major;
-        ULONG minor;
-        ULONG build;
-        ULONG platform;
-        wchar_t csd[128];
-    } OsInfo;
-    typedef LONG(WINAPI *RtlGetVersionFn)(OsInfo *);
-    RtlGetVersionFn fn;
-    OsInfo info;
-
-    fn = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
-    if (fn == NULL) return TRUE; /* assume a modern Windows */
-    ZeroMemory(&info, sizeof info);
-    info.size = sizeof info;
-    if (fn(&info) != 0) return TRUE;
-    return info.major >= 10;
+static BOOL webView2RuntimePresent(void) {
+    return runtimeVersionText(NULL, 0);
 }
 
 /** SHA-256 of a file via Windows CNG, compared (case-insensitive) against a
@@ -728,6 +1031,7 @@ static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *l
             /* second try through the IE download stack (different proxy path) */
             HRESULT hr = URLDownloadToFileW(NULL, url, destPath, 0, NULL);
             err = (DWORD)hr;
+            diagf(L"download: urlmon attempt returned 0x%08X", (unsigned)err);
             if (hr == S_OK) {
                 HANDLE probe =
                     CreateFileW(destPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
@@ -752,6 +1056,7 @@ static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *l
                                   WINHTTP_NO_PROXY_BYPASS, 0);
         if (session == NULL) {
             err = GetLastError();
+            diagf(L"download: WinHttpOpen failed (error %lu), host %s", (unsigned long)err, host);
             goto next;
         }
         WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
@@ -763,6 +1068,7 @@ static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *l
         connect = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
         if (connect == NULL) {
             err = GetLastError();
+            diagf(L"download: connect to %s failed (error %lu)", host, (unsigned long)err);
             goto next;
         }
         request = WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
@@ -774,10 +1080,12 @@ static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *l
         if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0,
                                 0, 0)) {
             err = GetLastError();
+            diagf(L"download: send to %s failed (error %lu)", host, (unsigned long)err);
             goto next;
         }
         if (!WinHttpReceiveResponse(request, NULL)) {
             err = GetLastError();
+            diagf(L"download: receive from %s failed (error %lu)", host, (unsigned long)err);
             goto next;
         }
 
@@ -838,8 +1146,12 @@ static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *l
         if (session != NULL) WinHttpCloseHandle(session);
         if (!ok) DeleteFileW(destPath);
         if (err != 0 && lastErr != NULL) *lastErr = err;
+        if (!ok && err != 0 && attempt != 1)
+            diagf(L"download: attempt %d from %s failed (error %lu)", attempt + 1, host,
+                  (unsigned long)err);
         if (!ok && attempt < 2) Sleep(1500);
     }
+    if (ok) diagf(L"download: installer received from %s", host);
     return ok;
 }
 
@@ -886,8 +1198,8 @@ static BOOL runInstaller(const wchar_t *exePath, BOOL visible, DWORD *exitCode) 
 }
 
 /** worker: download (hash-verified) -> silent install (visible fallback) ->
- *  report back; the window stays responsive because this runs off the UI
- *  thread */
+ *  wait for registration -> report back; the window stays responsive
+ *  because this runs off the UI thread */
 static DWORD WINAPI setupThread(LPVOID arg) {
     wchar_t base[MAX_PATH];
     wchar_t setupPath[MAX_PATH];
@@ -896,47 +1208,102 @@ static DWORD WINAPI setupThread(LPVOID arg) {
     BOOL done = FALSE;
     DWORD exitCode = 1;
     BOOL ran;
+    int i;
 
     (void)arg;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    diagf(L"--- setup attempt %u (%s, %s) ---", ++g_attempt, g_osVer, g_archName);
     if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK) {
         swprintf(setupPath, MAX_PATH, L"%s\\%s\\%s", base, APP_DIR, SETUP_EXE);
 
+        /* pick Microsoft's installer for this exact machine: x64/ARM64 on
+         * Windows 10+, the last supporting build on Windows 7/8.1 */
         if (windowsAtLeast10()) {
-            url = WVR_URL_WIN10;
-            sha = WVR_SHA_WIN10;
-        } else {
+            if (g_archId == PROCESSOR_ARCHITECTURE_ARM64) {
+                url = WVR_URL_ARM64;
+                sha = WVR_SHA_ARM64;
+            } else {
+                url = WVR_URL_X64;
+                sha = WVR_SHA_X64;
+            }
+        } else if (g_archId == PROCESSOR_ARCHITECTURE_AMD64) {
             url = WVR_URL_WIN7;
             sha = WVR_SHA_WIN7;
+        } else {
+            url = NULL;
+            sha = NULL;
         }
 
-        PostMessage(g_hwnd, WM_APP_SETSTATUS, 1, 0);
-        if (downloadToFile(url, setupPath, &g_failCode)) {
-            if (!sha256FileMatches(setupPath, sha)) {
-                g_failStage = SETUP_FAIL_VERIFY;
-            } else {
-                PostMessage(g_hwnd, WM_APP_SETSTATUS, 2, 0);
-                ran = runInstaller(setupPath, FALSE, &exitCode);
-                if (ran && exitCode == 0) {
-                    done = TRUE;
+        if (url == NULL) {
+            g_failStage = SETUP_FAIL_NOSUPPORT;
+            g_failCode = ERROR_NOT_SUPPORTED;
+            diagf(L"no Microsoft installer exists for this Windows/arch combination");
+        } else {
+            PostMessage(g_hwnd, WM_APP_SETSTATUS, 1, 0);
+            if (downloadToFile(url, setupPath, &g_failCode)) {
+                if (!sha256FileMatches(setupPath, sha)) {
+                    g_failStage = SETUP_FAIL_VERIFY;
+                    diagf(L"checksum: downloaded installer did not match the pinned official one");
                 } else {
-                    /* silent path failed: Microsoft's own installer UI once */
-                    g_failCode = ran ? exitCode : GetLastError();
-                    ran = runInstaller(setupPath, TRUE, &exitCode);
-                    if (ran) g_failCode = exitCode;
-                    if (ran && exitCode == 0) done = TRUE;
-                    if (!done) g_failStage = SETUP_FAIL_INSTALL;
+                    diagf(L"checksum: official Microsoft installer verified");
+                    PostMessage(g_hwnd, WM_APP_SETSTATUS, 2, 0);
+                    ran = runInstaller(setupPath, FALSE, &exitCode);
+                    diagf(L"install: silent run exit %lu", (unsigned long)exitCode);
+                    /* 3010/1641 = installed, reboot pending: the runtime files
+                     * are in place, so this counts as success */
+                    if (!ran || (exitCode != 0 && exitCode != 3010 && exitCode != 1641)) {
+                        /* silent path failed: Microsoft's own installer UI once */
+                        g_failCode = ran ? exitCode : GetLastError();
+                        diagf(L"install: falling back to visible installer (code %lu)",
+                              (unsigned long)g_failCode);
+                        ran = runInstaller(setupPath, TRUE, &exitCode);
+                        if (ran) g_failCode = exitCode;
+                        diagf(L"install: visible run exit %lu", (unsigned long)exitCode);
+                    }
+                    if (ran && (exitCode == 0 || exitCode == 3010 || exitCode == 1641)) {
+                        done = TRUE;
+                    } else {
+                        g_failStage = SETUP_FAIL_INSTALL;
+                    }
                 }
+            } else if (g_failStage == 0) {
+                g_failStage = SETUP_FAIL_DOWNLOAD;
             }
-        } else if (g_failStage == 0) {
-            g_failStage = SETUP_FAIL_DOWNLOAD;
         }
+
         if (done) {
-            Sleep(1500); /* let the install settle before the loader looks for it */
+            /* let the freshly installed runtime finish registering; the
+             * Evergreen installer can lag a few seconds behind its own
+             * exit code, and a wrong "installed but unusable" report here
+             * would put the user on the failure path for nothing */
+            BOOL present = FALSE;
+            for (i = 0; i < 5; i++) {
+                Sleep(3000);
+                present = webView2RuntimePresent();
+                if (present) break;
+            }
+            if (present) {
+                diagf(L"post-install: runtime registered and usable");
+            } else if (g_loaderMod != NULL) {
+                /* loader is fine but Windows still reports nothing: EdgeUpdate
+                 * registration is blocked or AV interfered */
+                done = FALSE;
+                g_failStage = SETUP_FAIL_ENV;
+                g_envHr = (HRESULT)0x80004005; /* E_FAIL: nothing more specific exists */
+                diagf(L"post-install: installer exited 0 but no runtime after 15 s "
+                      L"(check EdgeUpdate policy / antivirus)");
+            } else {
+                /* the loader itself is broken; the runtime may be fine */
+                done = FALSE;
+                g_failStage = SETUP_FAIL_LOADER;
+                diagf(L"post-install: loader dll unusable, runtime check impossible");
+            }
             DeleteFileW(setupPath);
         }
     } else {
         g_failStage = SETUP_FAIL_DOWNLOAD;
+        g_failCode = (DWORD)E_FAIL;
+        diagf(L"setup: could not resolve the %%LOCALAPPDATA%% folder");
     }
     PostMessage(g_hwnd, WM_APP_SETUP_DONE, done ? 1 : 0, 0);
     CoUninitialize();
@@ -964,9 +1331,18 @@ static void startSetup(void) {
     if (!showRuntimeError()) PostQuitMessage(2);
 }
 
-/** (re)create the WebView2 environment; each attempt gets a fresh 30 s watchdog */
+/** (re)create the WebView2 environment; each attempt gets a fresh 30 s watchdog.
+ *  If the loader is unusable (AV quarantine, blocked write), retry it here —
+ *  a bare return would leave the window stuck on "Starting Word..." forever. */
 static void startEnvironment(void) {
-    if (g_createEnv == NULL) return;
+    if (g_createEnv == NULL) {
+        g_failStage = SETUP_FAIL_LOADER;
+        if (ensureLoader()) g_failStage = 0;
+    }
+    if (g_createEnv == NULL) {
+        if (!showRuntimeError()) PostQuitMessage(2);
+        return;
+    }
     SetTimer(g_hwnd, 1, 30000, NULL);
     g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
 }
@@ -1014,11 +1390,16 @@ static HRESULT STDMETHODCALLTYPE envHandler_Invoke(
                 CreateDirectoryW(g_dataDir, NULL);
             }
             g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
-        } else if (showRuntimeError()) {
-            g_envAttempts = 1;
-            startSetup(); /* user chose Retry: run the setup sequence again */
         } else {
-            PostQuitMessage(2);
+            /* final failure: record the exact HRESULT so the dialog can show it */
+            g_failStage = SETUP_FAIL_ENV;
+            g_envHr = errorCode;
+            if (showRuntimeError()) {
+                g_envAttempts = 1;
+                startSetup(); /* user chose Retry: run the setup sequence again */
+            } else {
+                PostQuitMessage(2);
+            }
         }
     }
     return S_OK;
@@ -1122,11 +1503,16 @@ static HRESULT STDMETHODCALLTYPE ctlHandler_Invoke(
         ShowWindow(g_hwnd, SW_SHOWDEFAULT);
         UpdateWindow(g_hwnd);
         ICoreWebView2Controller_MoveFocus(g_controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-    } else if (showRuntimeError()) {
-        g_envAttempts = 1;
-        startSetup();
     } else {
-        PostQuitMessage(2);
+        /* controller failure while the environment exists: same diagnostics path */
+        g_failStage = SETUP_FAIL_ENV;
+        g_envHr = errorCode;
+        if (showRuntimeError()) {
+            g_envAttempts = 1;
+            startSetup();
+        } else {
+            PostQuitMessage(2);
+        }
     }
     return S_OK;
 }
@@ -1201,7 +1587,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 SETUP_STATUS_START, SETUP_STATUS_DOWNLOAD, SETUP_STATUS_INSTALL,
             };
             if (wParam < 3) {
+                size_t len;
                 lstrcpynW(g_statusText, statuses[wParam], STATUS_MAX);
+                len = wcslen(g_statusText);
+                if (len + 40 < STATUS_MAX) {
+                    _snwprintf(g_statusText + len, STATUS_MAX - len - 1, L"\n\nbuild %s",
+                               g_build);
+                    g_statusText[STATUS_MAX - 1] = L'\0';
+                }
                 InvalidateRect(hwnd, NULL, TRUE);
                 UpdateWindow(hwnd);
             }
@@ -1229,8 +1622,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             /* the runtime never reported back (hung or blocked): offer retry */
             if (wParam == 1 && g_controller == NULL) {
                 KillTimer(hwnd, 1);
+                g_failStage = SETUP_FAIL_ENV;
+                g_envTimeout = TRUE;
+                g_envHr = (HRESULT)0x80004005;
                 if (showRuntimeError()) {
                     g_envAttempts = 1;
+                    g_envTimeout = FALSE;
                     startSetup();
                 } else {
                     DestroyWindow(hwnd);
@@ -1268,12 +1665,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     wchar_t appDir[MAX_PATH];
     wchar_t binDir[MAX_PATH];
     wchar_t dataDir[MAX_PATH];
-    wchar_t loaderPath[MAX_PATH];
     HRSRC res;
     HGLOBAL handle;
     const char *htmlBytes;
     DWORD htmlSize;
-    HMODULE loaderMod = NULL;
+    char stamp[48];
     int x, y, w, h;
     MSG msg;
     BOOL haveDirs;
@@ -1284,6 +1680,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
 
     SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+
+    /* identify this exact build in every status card and failure dialog:
+       a screenshot of either proves which exe the user is actually running */
+    sprintf(stamp, "%s %s", __DATE__, __TIME__);
+    MultiByteToWideChar(CP_UTF8, 0, stamp, -1, g_build, (int)(sizeof g_build / sizeof(wchar_t)));
+    detectArch();
+    windowsAtLeast10();
+    readRuntimeRegistry();
 
     /* the local AI bridge runs for the whole process lifetime; the web app
        inside the WebView2 window probes it and routes AI calls through it */
@@ -1298,11 +1702,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
         swprintf(appDir, MAX_PATH, L"%s\\%s", base, APP_DIR);
         swprintf(binDir, MAX_PATH, L"%s\\bin", appDir);
         swprintf(dataDir, MAX_PATH, L"%s\\WebData", appDir);
-        swprintf(loaderPath, MAX_PATH, L"%s\\WebView2Loader.dll", binDir);
+        swprintf(g_loaderPath, MAX_PATH, L"%s\\WebView2Loader.dll", binDir);
         CreateDirectoryW(appDir, NULL);
         CreateDirectoryW(binDir, NULL);
         CreateDirectoryW(dataDir, NULL);
-        writeResource(RES_LOADER_DLL, loaderPath);
         lstrcpynW(g_dataDir, dataDir, MAX_PATH);
     }
 
@@ -1317,12 +1720,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
         }
     }
 
-    /* load the embedded loader dll and its one export */
-    if (haveDirs) loaderMod = LoadLibraryW(loaderPath);
-    if (loaderMod != NULL) {
-        g_createEnv =
-            (CreateEnvFn)(void *)GetProcAddress(loaderMod, "CreateCoreWebView2EnvironmentWithOptions");
-    }
+    /* write + load the embedded loader dll and its one export */
+    if (haveDirs) ensureLoader();
+    if (g_loaderMod == NULL)
+        diagf(L"startup: loader dll unavailable%s", g_loaderErr ? L"" : L" (write failed)");
 
     /* the window (created hidden; shown once the webview is ready) */
     ZeroMemory(&wc, sizeof(wc));
@@ -1361,10 +1762,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
         return 0;
     }
     if (g_createEnv == NULL) {
-        /* the loader dll could not be used: plain error dialog, never a browser */
-        showRuntimeError();
-        DestroyWindow(g_hwnd);
-    } else if (webView2RuntimePresent(loaderMod)) {
+        /* the loader dll could not be used: plain error dialog, never a browser;
+           if the user picks Retry, WM_APP_SETUP_RETRY re-runs the loader first */
+        g_failStage = SETUP_FAIL_LOADER;
+        if (!showRuntimeError()) DestroyWindow(g_hwnd);
+    } else if (webView2RuntimePresent()) {
         /* runtime is there: straight to the normal start sequence */
         g_envAttempts = 1;
         startEnvironment();
