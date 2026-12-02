@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Word</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        font-family: 'Segoe UI', system-ui, sans-serif;
+        background: #fff;
+        color: #1b1b1b;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .card {
+        width: 360px;
+        text-align: center;
+      }
+      .logo {
+        width: 72px;
+        height: 72px;
+        border-radius: 14px;
+        background: #2b579a;
+        color: #fff;
+        font-size: 44px;
+        font-weight: 600;
+        line-height: 72px;
+        margin: 0 auto 18px;
+        user-select: none;
+      }
+      h1 {
+        font-size: 20px;
+        margin: 0 0 4px;
+        font-weight: 600;
+      }
+      .status {
+        font-size: 13px;
+        color: #666;
+        min-height: 18px;
+      }
+      .spin {
+        width: 26px;
+        height: 26px;
+        border: 3px solid #e1e6ef;
+        border-top-color: #2b579a;
+        border-radius: 50%;
+        margin: 16px auto 10px;
+        animation: s 0.9s linear infinite;
+      }
+      @keyframes s {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      .err {
+        display: none;
+      }
+      .err p {
+        font-size: 13.5px;
+        color: #444;
+        line-height: 1.55;
+        margin: 10px 0 14px;
+      }
+      button {
+        font:
+          600 13.5px 'Segoe UI',
+          sans-serif;
+        background: #2b579a;
+        color: #fff;
+        border: 0;
+        border-radius: 4px;
+        padding: 8px 26px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #204175;
+      }
+      .tiny {
+        font-size: 11px;
+        color: #999;
+        margin-top: 14px;
+        line-height: 1.6;
+      }
+      a {
+        color: #2b579a;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="logo">W</div>
+      <h1>Word</h1>
+      <div id="run">
+        <div class="spin"></div>
+        <div class="status" id="st">Starting Word...</div>
+      </div>
+      <div class="err" id="err">
+        <p>
+          Word could not reach the internet.<br />The app starts from the web, so it needs an online
+          connection.
+        </p>
+        <button id="retry">Try again</button>
+        <p class="tiny">
+          Check your connection (Wi-Fi, VPN, proxy, firewall) and retry.<br />You can also
+          <a href="https://etb190.github.io/word/">open the app in your browser</a>.
+        </p>
+      </div>
+    </div>
+    <script>
+      /* Probes a tiny image on the app origin: onload = online -> open the app;
+   onerror = still offline -> retry, then show the error card with a Retry button. */
+      var APP = 'https://etb190.github.io/word/',
+        PROBE = 'https://etb190.github.io/word/probe.png',
+        MAX = 3
+      var st = document.getElementById('st'),
+        run = document.getElementById('run'),
+        err = document.getElementById('err')
+      var n = 0
+      function ok() {
+        st.textContent = 'Connected - opening Word...'
+        setTimeout(function () {
+          location.replace(APP)
+        }, 350)
+      }
+      function fail() {
+        run.style.display = 'none'
+        err.style.display = 'block'
+      }
+      function probe() {
+        n++
+        if (n > MAX) {
+          fail()
+          return
+        }
+        st.textContent =
+          n === 1
+            ? 'Starting Word... checking connection'
+            : 'Still trying... (' + n + ' of ' + MAX + ')'
+        var img = new Image(),
+          done = false,
+          timer = null
+        function schedule() {
+          setTimeout(probe, 900)
+        }
+        img.onload = function () {
+          if (!done) {
+            done = true
+            clearTimeout(timer)
+            ok()
+          }
+        }
+        img.onerror = function () {
+          if (!done) {
+            done = true
+            clearTimeout(timer)
+            if (n >= MAX) {
+              fail()
+            } else {
+              schedule()
+            }
+          }
+        }
+        timer = setTimeout(function () {
+          if (!done) {
+            done = true
+            if (n >= MAX) {
+              fail()
+            } else {
+              schedule()
+            }
+          }
+        }, 5000)
+        img.src = PROBE + '?t=' + Date.now()
+      }
+      document.getElementById('retry').onclick = function () {
+        err.style.display = 'none'
+        run.style.display = 'block'
+        n = 0
+        probe()
+      }
+      probe()
+    </script>
+  </body>
+</html>
