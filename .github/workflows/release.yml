@@ -112,7 +112,7 @@ jobs:
           cd launcher
           x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
           x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
-            -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -static \
+            -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -lbcrypt -lurlmon -static \
             -Wl,--nxcompat,--dynamicbase,--high-entropy-va
           strip Word.exe || true
           SIZE=$(stat -c%s Word.exe)

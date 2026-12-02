@@ -6,16 +6,16 @@
  * a genuine native window titled "Word" with its own taskbar icon — no
  * browser window, no Edge chrome, no fallback to any browser, ever.
  *
- * v6 makes the app self-sufficient on machines where the WebView2 runtime is
- * missing: instead of a dialog that sent the user to a download page (v5's
- * OK button even opened the default browser), Word now downloads the official
- * Evergreen bootstrapper from go.microsoft.com over HTTPS, runs its silent
- * installer (Windows asks for admin approval once when the machine requires
- * it), waits for it to finish and then simply opens. Nothing browser-shaped
- * exists in this build: every remaining failure ends in a plain error dialog
- * with Retry, a slow WebView2 start just waits (30 s), and the environment is
- * retried once on a fresh user-data folder, which recovers the common
- * "corrupt profile after an update" case.
+ * v7 fixes the one-time self-setup: Microsoft retired the fwlink that v6
+ * used, so the bootstrapper download silently turned into a Bing HTML page
+ * and every setup failed. The setup now downloads Microsoft's full offline
+ * Evergreen installer directly (hash-pinned to the official checksum, with
+ * the right build per Windows version: the current runtime on Windows 10+,
+ * runtime 109 on Windows 7/8.1), verifies it byte-for-byte, installs it
+ * silently (Microsoft's visible installer UI as fallback, UAC when the
+ * machine needs admin) and then simply opens. Nothing browser-shaped exists
+ * in this build: every remaining failure ends in a plain error dialog with
+ * Retry that reports the exact stage and error code.
  *
  * Local AI bridge: the app's AI runs on one fixed backend (NVIDIA Nemotron
  * on NVIDIA's NIM gateway), and that gateway refuses browser calls from any
@@ -38,7 +38,7 @@
  * Build (cross-compile from Linux CI):
  *   x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
  *   x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
- *     -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -static
+ *     -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -lbcrypt -lurlmon -static
  *
  * Resources (word.rc): 1 = ICON, 2 = WebView2Loader.dll, 3 = start.html
  */
@@ -60,11 +60,24 @@
 #include <shlobj.h>
 #include <objbase.h>
 #include <winhttp.h>
+#include <urlmon.h>
+#include <bcrypt.h>
 #include "WebView2.h"
 #include <wchar.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+
+/* older mingw headers may not carry the TLS 1.2 flag */
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 0x00000080
+#endif
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 0x00000200
+#endif
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 0x00000800
+#endif
 
 /** where the loader dll, the start page and the WebView2 user-data folders live */
 static const wchar_t APP_DIR[] = L"Word";
@@ -105,28 +118,51 @@ static const wchar_t NVIDIA_CHAT_PATH[] = L"/v1/chat/completions";
 /* ------------------------------------------------------------------ */
 /* one-time runtime setup (v6): Word installs its own WebView2 runtime */
 
-/** official Evergreen bootstrapper redirect for the WebView2 Runtime */
-static const wchar_t SETUP_HOST[] = L"go.microsoft.com";
-static const wchar_t SETUP_PATH[] = L"/fwlink/p/?LinkId=2128703";
-static const wchar_t SETUP_EXE[] = L"WebView2Setup.exe";
+/* Microsoft's own offline Evergreen installers, pinned to the official
+ * checksums (Windows 10+ build from the winget manifest, Windows 7/8.1
+ * build from the Update Catalog). The old fwlink bootstrapper now redirects
+ * to bing.com — which is why v6 setups failed everywhere — these direct
+ * URLs are what Microsoft itself ships. */
+static const wchar_t WVR_URL_WIN10[] =
+    L"https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/"
+    L"63f7af19-5d22-43ab-af18-239a7b23b84c/MicrosoftEdgeWebView2RuntimeInstallerX64.exe";
+static const char WVR_SHA_WIN10[] =
+    "47BC51387AFF95C1275CE38CFBBB5FBAB99B43B33214049877BBCDBCC7A970D5";
+static const wchar_t WVR_URL_WIN7[] =
+    L"https://catalog.s.download.windowsupdate.com/c/msdownload/update/software/updt/2023/09/"
+    L"microsoftedgestandaloneinstallerx64_1c890b4b8dd6b7c93da98ebdc08ecdc5e30e50cb.exe";
+static const char WVR_SHA_WIN7[] =
+    "EAC95C8095EC5F9971EADE9827D8FB67FD251F5C16E702B5312D31067E39119B";
+
+/** the installer file lands here (deleted again after a successful install) */
+static const wchar_t SETUP_EXE[] = L"WebView2RuntimeInstaller.exe";
 
 /* status updates posted from the setup worker to the UI thread */
 #define WM_APP_SETSTATUS (WM_APP + 0)
 #define WM_APP_SETUP_DONE (WM_APP + 1)
 #define WM_APP_SETUP_RETRY (WM_APP + 2)
 
+/** why the setup gave up (reported in the error dialog, so a screenshot is
+ *  enough to diagnose a machine remotely) */
+#define SETUP_FAIL_DOWNLOAD 1
+#define SETUP_FAIL_VERIFY 2
+#define SETUP_FAIL_INSTALL 3
+static int g_failStage = 0;
+static DWORD g_failCode = 0;
+
 #define STATUS_MAX 384
 static wchar_t g_statusText[STATUS_MAX]; /* drawn in the window until the editor covers it */
 static BOOL g_setupRunning = FALSE;      /* one setup worker at a time */
 
 static const wchar_t SETUP_STATUS_START[] =
-    L"Setting up Word...\n\nOne-time download of a Windows component Word needs. No browser is used.";
+    L"Setting up Word...\n\nOne-time setup: Word will download and install a Windows component it "
+    L"needs (a few hundred MB). No browser is used.";
 static const wchar_t SETUP_STATUS_DOWNLOAD[] =
-    L"Setting up Word (1 of 2)...\n\nDownloading a Windows component Word needs (one time). This may "
-    L"take a moment.";
+    L"Setting up Word (1 of 3)...\n\nDownloading a Windows component Word needs (one time, a few "
+    L"hundred MB).";
 static const wchar_t SETUP_STATUS_INSTALL[] =
-    L"Setting up Word (2 of 2)...\n\nInstalling. This can take a few minutes; Windows may ask for "
-    L"permission once.";
+    L"Setting up Word (2 of 3)...\n\nInstalling. This can take a couple of minutes; Windows may ask "
+    L"for permission once.";
 
 static volatile LONG g_bridgeConnections = 0;
 
@@ -535,16 +571,40 @@ static DWORD WINAPI bridgeThread(LPVOID arg) {
  *  either (v5's OK button did: that link is gone). Returns TRUE when the
  *  user chose Retry — the setup + start sequence then runs again. */
 static BOOL showRuntimeError(void) {
+    static wchar_t text[512];
     int choice;
     if (g_errorShown) return FALSE;
     g_errorShown = TRUE;
-    choice = MessageBoxW(NULL,
-                         L"Word could not open its app window because the Windows "
-                         L"component it needs (WebView2 Runtime) is missing or not working.\n\n"
-                         L"Word already tried to set it up by itself. Check your internet "
-                         L"connection and click Retry, or Cancel to close Word. "
-                         L"Word never opens a web browser.",
-                         L"Word", MB_RETRYCANCEL | MB_ICONWARNING);
+    if (g_failStage == SETUP_FAIL_DOWNLOAD) {
+        swprintf(text, 512,
+                 L"Word could not open its app window because the Windows component it needs "
+                 L"(WebView2 Runtime) is missing, and the one-time download failed (error 0x%08X).\n\n"
+                 L"Check your internet connection and click Retry, or Cancel to close Word. "
+                 L"Word never opens a web browser.",
+                 g_failCode);
+    } else if (g_failStage == SETUP_FAIL_VERIFY) {
+        lstrcpynW(text,
+                  L"Word could not open its app window because the Windows component it needs "
+                  L"(WebView2 Runtime) is missing, and the downloaded installer did not match "
+                  L"Microsoft's official checksum.\n\nClick Retry to download it again, or Cancel to "
+                  L"close Word. Word never opens a web browser.",
+                  512);
+    } else if (g_failStage == SETUP_FAIL_INSTALL) {
+        swprintf(text, 512,
+                 L"Word could not open its app window because the Windows component it needs "
+                 L"(WebView2 Runtime) is missing, and installing it failed (exit code 0x%08X).\n\n"
+                 L"If Windows asked for permission and was declined, an administrator has to approve "
+                 L"it once. Click Retry to try again, or Cancel to close Word. Word never opens a "
+                 L"web browser.",
+                 g_failCode);
+    } else {
+        lstrcpynW(text,
+                  L"Word could not open its app window because the Windows component it needs "
+                  L"(WebView2 Runtime) is missing or not working.\n\nClick Retry to set it up, or "
+                  L"Cancel to close Word. Word never opens a web browser.",
+                  512);
+    }
+    choice = MessageBoxW(NULL, text, L"Word", MB_RETRYCANCEL | MB_ICONWARNING);
     if (choice == IDRETRY) {
         g_errorShown = FALSE;
         PostMessage(g_hwnd, WM_APP_SETUP_RETRY, 0, 0);
@@ -572,92 +632,235 @@ static BOOL webView2RuntimePresent(HMODULE loaderMod) {
     return present;
 }
 
-/** download the bootstrapper over HTTPS (system proxy honored) and write it
- *  to destPath; only a real PE file (MZ header) counts as success */
-static BOOL downloadToFile(const wchar_t *host, const wchar_t *path, const wchar_t *destPath) {
-    HINTERNET session = NULL, connect = NULL, request = NULL;
-    HANDLE file = INVALID_HANDLE_VALUE;
-    BYTE *buf = NULL;
-    size_t cap = 0, len = 0;
-    BOOL complete = FALSE, ok = FALSE;
+/** TRUE when Windows is 10 or newer (runtime 109 is the last one for 7/8.1) */
+static BOOL windowsAtLeast10(void) {
+    typedef struct {
+        ULONG size;
+        ULONG major;
+        ULONG minor;
+        ULONG build;
+        ULONG platform;
+        wchar_t csd[128];
+    } OsInfo;
+    typedef LONG(WINAPI *RtlGetVersionFn)(OsInfo *);
+    RtlGetVersionFn fn;
+    OsInfo info;
 
-    session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                          WINHTTP_NO_PROXY_BYPASS, 0);
-    if (session == NULL)
-        session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
-                              WINHTTP_NO_PROXY_BYPASS, 0);
-    if (session == NULL) goto done;
-    WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
-    connect = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (connect == NULL) goto done;
-    request = WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    if (request == NULL) goto done;
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
-                            0))
-        goto done;
-    if (!WinHttpReceiveResponse(request, NULL)) goto done;
+    fn = (RtlGetVersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+    if (fn == NULL) return TRUE; /* assume a modern Windows */
+    ZeroMemory(&info, sizeof info);
+    info.size = sizeof info;
+    if (fn(&info) != 0) return TRUE;
+    return info.major >= 10;
+}
 
-    cap = 262144;
-    buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cap);
-    if (buf == NULL) goto done;
-    for (;;) {
-        DWORD avail = 0, got = 0;
-        if (!WinHttpQueryDataAvailable(request, &avail)) break;
-        if (avail == 0) {
-            complete = TRUE;
-            break;
-        }
-        if (len + avail + 1 > cap) {
-            size_t ncap = cap;
-            BYTE *nb;
-            while (ncap < len + avail + 1) ncap *= 2;
-            nb = (BYTE *)HeapReAlloc(GetProcessHeap(), 0, buf, ncap);
-            if (nb == NULL) break;
-            buf = nb;
-            cap = ncap;
-        }
-        if (!WinHttpReadData(request, buf + len, avail, &got) || got == 0) break;
-        len += (size_t)got;
-        if (len > 96u * 1024u * 1024u) break; /* sane ceiling; the bootstrapper is ~2 MB */
-    }
+/** SHA-256 of a file via Windows CNG, compared (case-insensitive) against a
+ *  hex string; a NULL/empty expectation accepts any file */
+static BOOL sha256FileMatches(const wchar_t *path, const char *hexExpected) {
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    DWORD objLen = 0, digestLen = 0, cb = 0, read = 0;
+    unsigned char digest[32];
+    unsigned char chunk[65536];
+    char hex[65];
+    NTSTATUS st = 0;
+    HANDLE file;
+    unsigned char *obj = NULL;
+    int i;
 
-    if (complete && len >= 2 && buf[0] == 'M' && buf[1] == 'Z') {
-        DWORD written = 0;
-        file = CreateFileW(destPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                           NULL);
-        if (file != INVALID_HANDLE_VALUE) {
-            ok = WriteFile(file, buf, (DWORD)len, &written, NULL) && written == len;
-            CloseHandle(file);
-            file = INVALID_HANDLE_VALUE;
+    if (hexExpected == NULL || hexExpected[0] == '\0') return TRUE;
+    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    st = BCryptOpenAlgorithmProvider(&alg, L"SHA256", NULL, 0);
+    if (st == 0)
+        st = BCryptGetProperty(alg, L"ObjectLength", (PUCHAR)&objLen, sizeof objLen, &cb, 0);
+    if (st == 0)
+        st = BCryptGetProperty(alg, L"HashDigestLength", (PUCHAR)&digestLen, sizeof digestLen, &cb, 0);
+    if (st == 0 && digestLen != sizeof digest) st = (NTSTATUS)1;
+    if (st == 0) {
+        obj = (unsigned char *)HeapAlloc(GetProcessHeap(), 0, objLen);
+        if (obj != NULL) {
+            st = BCryptCreateHash(alg, &hash, obj, objLen, NULL, 0, 0);
+            while (st == 0 && ReadFile(file, chunk, sizeof chunk, &read, NULL) && read > 0) {
+                st = BCryptHashData(hash, chunk, read, 0);
+            }
+            if (st == 0) st = BCryptFinishHash(hash, digest, sizeof digest, 0);
+        } else {
+            st = (NTSTATUS)1;
         }
     }
+    CloseHandle(file);
+    if (hash != NULL) BCryptDestroyHash(hash);
+    if (alg != NULL) BCryptCloseAlgorithmProvider(alg, 0);
+    if (obj != NULL) HeapFree(GetProcessHeap(), 0, obj);
+    if (st != 0) return FALSE;
+    for (i = 0; i < (int)sizeof digest; i++) sprintf(hex + i * 2, "%02X", digest[i]);
+    hex[64] = '\0';
+    return _strnicmp(hex, hexExpected, 64) == 0;
+}
 
-done:
-    if (buf != NULL) HeapFree(GetProcessHeap(), 0, buf);
-    if (!ok) DeleteFileW(destPath);
-    if (request != NULL) WinHttpCloseHandle(request);
-    if (connect != NULL) WinHttpCloseHandle(connect);
-    if (session != NULL) WinHttpCloseHandle(session);
+/** download a full URL over HTTPS: WinHTTP (TLS 1.2 forced on, system proxy
+ *  honored) first, then the IE download stack as a second proxy path, then
+ *  WinHTTP once more. Only a real PE file (MZ header) counts as success.
+ *  *lastErr receives the most useful failure code for the error dialog. */
+static BOOL downloadToFile(const wchar_t *url, const wchar_t *destPath, DWORD *lastErr) {
+    const wchar_t *path;
+    wchar_t host[256];
+    BOOL ok = FALSE;
+    int attempt;
+    DWORD err = 0;
+
+    if (lastErr != NULL) *lastErr = 0;
+    if (wcsncmp(url, L"https://", 8) != 0) return FALSE;
+    path = wcschr(url + 8, L'/');
+    if (path == NULL || (size_t)(path - url - 8) >= 256) return FALSE;
+    lstrcpynW(host, url + 8, (int)(path - url - 8) + 1);
+
+    for (attempt = 0; attempt < 3 && !ok; attempt++) {
+        HINTERNET session = NULL, connect = NULL, request = NULL;
+        BYTE *buf = NULL;
+        size_t cap = 0, len = 0;
+        BOOL complete = FALSE;
+
+        DeleteFileW(destPath);
+        if (attempt == 1) {
+            /* second try through the IE download stack (different proxy path) */
+            HRESULT hr = URLDownloadToFileW(NULL, url, destPath, 0, NULL);
+            err = (DWORD)hr;
+            if (hr == S_OK) {
+                HANDLE probe =
+                    CreateFileW(destPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+                if (probe != INVALID_HANDLE_VALUE) {
+                    char mz[2] = {0, 0};
+                    DWORD got = 0;
+                    if (ReadFile(probe, mz, 2, &got, NULL) && got == 2 && mz[0] == 'M' && mz[1] == 'Z')
+                        ok = TRUE;
+                    CloseHandle(probe);
+                }
+            }
+            if (ok) break;
+            DeleteFileW(destPath);
+            continue;
+        }
+
+        session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                              WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session == NULL)
+            session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                                  WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session == NULL) {
+            err = GetLastError();
+            goto next;
+        }
+        WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
+        {
+            DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 |
+                              WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
+        }
+        connect = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (connect == NULL) {
+            err = GetLastError();
+            goto next;
+        }
+        request = WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (request == NULL) {
+            err = GetLastError();
+            goto next;
+        }
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0,
+                                0, 0)) {
+            err = GetLastError();
+            goto next;
+        }
+        if (!WinHttpReceiveResponse(request, NULL)) {
+            err = GetLastError();
+            goto next;
+        }
+
+        cap = 262144;
+        buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cap);
+        if (buf == NULL) {
+            err = ERROR_NOT_ENOUGH_MEMORY;
+            goto next;
+        }
+        for (;;) {
+            DWORD avail = 0, got = 0;
+            if (!WinHttpQueryDataAvailable(request, &avail)) {
+                err = GetLastError();
+                break;
+            }
+            if (avail == 0) {
+                complete = TRUE;
+                break;
+            }
+            if (len + avail + 1 > cap) {
+                size_t ncap = cap;
+                BYTE *nb;
+                while (ncap < len + avail + 1) ncap *= 2;
+                nb = (BYTE *)HeapReAlloc(GetProcessHeap(), 0, buf, ncap);
+                if (nb == NULL) {
+                    err = ERROR_NOT_ENOUGH_MEMORY;
+                    break;
+                }
+                buf = nb;
+                cap = ncap;
+            }
+            if (!WinHttpReadData(request, buf + len, avail, &got) || got == 0) {
+                err = GetLastError();
+                break;
+            }
+            len += (size_t)got;
+            if (len > 512u * 1024u * 1024u) break; /* hard ceiling */
+        }
+
+        if (complete && len >= 2 && buf[0] == 'M' && buf[1] == 'Z') {
+            HANDLE file = CreateFileW(destPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                      FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                ok = WriteFile(file, buf, (DWORD)len, &written, NULL) && written == len;
+                CloseHandle(file);
+            } else {
+                err = GetLastError();
+            }
+        } else if (err == 0) {
+            err = ERROR_INVALID_DATA;
+        }
+
+    next:
+        if (buf != NULL) HeapFree(GetProcessHeap(), 0, buf);
+        if (request != NULL) WinHttpCloseHandle(request);
+        if (connect != NULL) WinHttpCloseHandle(connect);
+        if (session != NULL) WinHttpCloseHandle(session);
+        if (!ok) DeleteFileW(destPath);
+        if (err != 0 && lastErr != NULL) *lastErr = err;
+        if (!ok && attempt < 2) Sleep(1500);
+    }
     return ok;
 }
 
-/** run the bootstrapper's silent install and wait for it to finish. The
- *  machine-wide install may need admin rights: when the direct launch is
- *  blocked (ERROR_ELEVATION_REQUIRED), relaunch through the UAC prompt. */
-static BOOL runInstallerSilently(const wchar_t *exePath) {
-    wchar_t cmdline[MAX_PATH + 40];
+/** run the installer and wait for it to finish; TRUE means it ran and the
+ *  exit code is known. The machine-wide install may need admin rights: when
+ *  the direct launch is blocked (ERROR_ELEVATION_REQUIRED), relaunch through
+ *  the UAC prompt. */
+static BOOL runInstaller(const wchar_t *exePath, BOOL visible, DWORD *exitCode) {
+    wchar_t cmdline[MAX_PATH + 48];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    DWORD code = 1;
 
-    swprintf(cmdline, MAX_PATH + 40, L"\"%s\" /silent /install", exePath);
+    swprintf(cmdline, MAX_PATH + 48, L"\"%s\" %s", exePath,
+             visible ? L"/install" : L"/silent /install");
     ZeroMemory(&si, sizeof si);
     si.cb = sizeof si;
     si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    si.wShowWindow = visible ? SW_SHOWNORMAL : SW_HIDE;
     ZeroMemory(&pi, sizeof pi);
-    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, visible ? 0 : CREATE_NO_WINDOW, NULL, NULL,
+                        &si, &pi)) {
         if (GetLastError() == ERROR_ELEVATION_REQUIRED) {
             SHELLEXECUTEINFOW sei;
             ZeroMemory(&sei, sizeof sei);
@@ -665,46 +868,78 @@ static BOOL runInstallerSilently(const wchar_t *exePath) {
             sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
             sei.lpVerb = L"runas";
             sei.lpFile = exePath;
-            sei.lpParameters = L"/silent /install";
-            sei.nShow = SW_HIDE;
+            sei.lpParameters = visible ? L"/install" : L"/silent /install";
+            sei.nShow = visible ? SW_SHOWNORMAL : SW_HIDE;
             if (!ShellExecuteExW(&sei) || sei.hProcess == NULL) return FALSE;
-            WaitForSingleObject(sei.hProcess, 15 * 60 * 1000);
-            GetExitCodeProcess(sei.hProcess, &code);
+            WaitForSingleObject(sei.hProcess, 20 * 60 * 1000);
+            GetExitCodeProcess(sei.hProcess, exitCode);
             CloseHandle(sei.hProcess);
-            return code == 0;
+            return TRUE;
         }
         return FALSE;
     }
-    WaitForSingleObject(pi.hProcess, 15 * 60 * 1000);
-    GetExitCodeProcess(pi.hProcess, &code);
+    WaitForSingleObject(pi.hProcess, 20 * 60 * 1000);
+    GetExitCodeProcess(pi.hProcess, exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return code == 0;
+    return TRUE;
 }
 
-/** worker: download -> silent install -> report back; the window stays
- *  responsive because this runs off the UI thread */
+/** worker: download (hash-verified) -> silent install (visible fallback) ->
+ *  report back; the window stays responsive because this runs off the UI
+ *  thread */
 static DWORD WINAPI setupThread(LPVOID arg) {
     wchar_t base[MAX_PATH];
     wchar_t setupPath[MAX_PATH];
-    BOOL installed;
+    const wchar_t *url;
+    const char *sha;
+    BOOL done = FALSE;
+    DWORD exitCode = 1;
+    BOOL ran;
 
     (void)arg;
-    if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) != S_OK) {
-        PostMessage(g_hwnd, WM_APP_SETUP_DONE, 0, 0);
-        return 0;
-    }
-    swprintf(setupPath, MAX_PATH, L"%s\\%s\\%s", base, APP_DIR, SETUP_EXE);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK) {
+        swprintf(setupPath, MAX_PATH, L"%s\\%s\\%s", base, APP_DIR, SETUP_EXE);
 
-    PostMessage(g_hwnd, WM_APP_SETSTATUS, 1, 0);
-    if (!downloadToFile(SETUP_HOST, SETUP_PATH, setupPath)) {
-        PostMessage(g_hwnd, WM_APP_SETUP_DONE, 0, 0);
-        return 0;
+        if (windowsAtLeast10()) {
+            url = WVR_URL_WIN10;
+            sha = WVR_SHA_WIN10;
+        } else {
+            url = WVR_URL_WIN7;
+            sha = WVR_SHA_WIN7;
+        }
+
+        PostMessage(g_hwnd, WM_APP_SETSTATUS, 1, 0);
+        if (downloadToFile(url, setupPath, &g_failCode)) {
+            if (!sha256FileMatches(setupPath, sha)) {
+                g_failStage = SETUP_FAIL_VERIFY;
+            } else {
+                PostMessage(g_hwnd, WM_APP_SETSTATUS, 2, 0);
+                ran = runInstaller(setupPath, FALSE, &exitCode);
+                if (ran && exitCode == 0) {
+                    done = TRUE;
+                } else {
+                    /* silent path failed: Microsoft's own installer UI once */
+                    g_failCode = ran ? exitCode : GetLastError();
+                    ran = runInstaller(setupPath, TRUE, &exitCode);
+                    if (ran) g_failCode = exitCode;
+                    if (ran && exitCode == 0) done = TRUE;
+                    if (!done) g_failStage = SETUP_FAIL_INSTALL;
+                }
+            }
+        } else if (g_failStage == 0) {
+            g_failStage = SETUP_FAIL_DOWNLOAD;
+        }
+        if (done) {
+            Sleep(1500); /* let the install settle before the loader looks for it */
+            DeleteFileW(setupPath);
+        }
+    } else {
+        g_failStage = SETUP_FAIL_DOWNLOAD;
     }
-    PostMessage(g_hwnd, WM_APP_SETSTATUS, 2, 0);
-    installed = runInstallerSilently(setupPath);
-    DeleteFileW(setupPath);
-    PostMessage(g_hwnd, WM_APP_SETUP_DONE, installed ? 1 : 0, 0);
+    PostMessage(g_hwnd, WM_APP_SETUP_DONE, done ? 1 : 0, 0);
+    CoUninitialize();
     return 0;
 }
 
@@ -714,6 +949,8 @@ static void startSetup(void) {
     HANDLE t;
     if (g_hwnd == NULL || g_setupRunning) return;
     g_setupRunning = TRUE;
+    g_failStage = 0;
+    g_failCode = 0;
     lstrcpynW(g_statusText, SETUP_STATUS_START, STATUS_MAX);
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
