@@ -1,0 +1,17 @@
+LIBRARY "ole32.dll"
+EXPORTS
+CoInitialize
+CoInitializeEx
+CoUninitialize
+CoCreateInstance
+CoCreateGuid
+CoTaskMemAlloc
+CoTaskMemFree
+CoTaskMemRealloc
+PropVariantClear
+PropVariantInit
+StringFromGUID2
+CoGetObjectContext
+CoIncrementMTAUsage
+CoGetMalloc
+CreateBindCtx

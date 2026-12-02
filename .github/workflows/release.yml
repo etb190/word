@@ -91,30 +91,50 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install MinGW cross-compiler
+      - name: Install windres (resource compiler)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          sudo apt-get install -y --no-install-recommends binutils-mingw-w64-x86-64
 
-      # the native window host links against the official WebView2 SDK:
-      # the loader DLL gets embedded into the exe, the header declares the COM
-      # interfaces. Both are pinned by version; only the EventToken.h shim is
-      # committed to the repo.
-      - name: Fetch the WebView2 SDK (loader + header)
+      - name: Install zig cc (cross-compiler)
+        run: pip install --quiet ziglang==0.14.1
+
+      # the native window host links the official WebView2 SDK statically:
+      # WebView2LoaderStatic.lib is compiled into Word.exe, so there is no
+      # loader DLL to drop next to it — antivirus has nothing to quarantine
+      # (the dropped DLL used to die with LoadLibrary error 126). The header
+      # declares the COM interfaces; only EventToken.h is hand-maintained.
+      - name: Fetch the WebView2 SDK (static loader + header)
         run: |
           curl -sSL -o webview2.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4370.26/microsoft.web.webview2.1.0.4370.26.nupkg"
-          unzip -q webview2.nupkg 'build/native/include/WebView2.h' 'build/native/x64/WebView2Loader.dll' -d webview2sdk
+          unzip -q webview2.nupkg 'build/native/include/WebView2.h' 'build/native/x64/WebView2LoaderStatic.lib' -d webview2sdk
           cp webview2sdk/build/native/include/WebView2.h launcher/sdk/WebView2.h
-          cp webview2sdk/build/native/x64/WebView2Loader.dll launcher/sdk/WebView2Loader.dll
+          cp webview2sdk/build/native/x64/WebView2LoaderStatic.lib launcher/sdk/mgwlibs/WebView2LoaderStatic.lib
+
+      # The MSVC-built static lib carries /DEFAULTLIB directives for
+      # ole32 and uuid, which the Windows linker resolves under mingw
+      # file names (libole32.a / libuuid.a). libole32.a is generated from
+      # a hand-kept export list with zig dlltool; libuuid.a is the GUID
+      # definitions compiled out of the SDK header (sdk/guids.c).
+      - name: Prepare the mingw-named import libraries
+        run: |
+          cd launcher
+          python3 -m ziglang dlltool -m i386:x86-64 -d sdk/ole32min.def -l sdk/mgwlibs/libole32.a
+          python3 -m ziglang cc -target x86_64-windows-gnu -O0 -c -o /tmp/guids.obj sdk/guids.c -Isdk
+          python3 -m ziglang ar rcs sdk/mgwlibs/libuuid.a /tmp/guids.obj
 
       - name: Build Word.exe (native WebView2 window host + AI bridge)
         run: |
           cd launcher
           x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
-          x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
+          python3 -m ziglang cc -target x86_64-windows-gnu -Os -Wno-date-time \
+            -DWORD_VERSION="0.1.${{ github.run_number }}" \
+            -o Word.exe word.c wordres.o \
             -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -lbcrypt -lurlmon -static \
-            -Wno-date-time \
-            -Wl,--nxcompat,--dynamicbase,--high-entropy-va
+            -Lsdk/mgwlibs -lWebView2LoaderStatic
+          # zig cc cannot pass /SUBSYSTEM:WINDOWS to lld-link: flip the PE
+          # header so the app does not flash a console window
+          python3 set-subsystem.py Word.exe
           strip Word.exe || true
           SIZE=$(stat -c%s Word.exe)
           echo "Word.exe = $SIZE bytes"
@@ -154,7 +174,7 @@ jobs:
           body: |
             **One exe. No installation. Under 1 MB. A real app window — with AI built in.**
 
-            - `Word.exe` (~290 KB) — double-click it and a native Word window
+            - `Word.exe` (~75 KB) — double-click it and a native Word window
               opens (its own window, its own taskbar icon — not a browser).
               It hosts the editor with the WebView2 engine that ships with
               Windows 10/11, and runs a local AI engine that the editor talks
@@ -181,10 +201,20 @@ jobs:
             Word never opens a web browser — there is no browser fallback in
             this build at all. In the rare case the WebView2 Runtime itself is
             unusable, Word retries once on a fresh profile and, if that still
-            fails, shows a plain error dialog with the link to install the
-            free WebView2 Runtime.
+            fails, shows a plain error dialog with Retry.
 
-            Build it yourself from `launcher/word.c` (CI builds it with mingw-w64).
+            What changed in v9: Microsoft's WebView2 loader is now compiled
+            into `Word.exe` itself (statically linked). Older builds wrote a
+            helper DLL to `%LOCALAPPDATA%\Word\bin` on first launch, which
+            some antivirus products quarantined (LoadLibrary error 126) —
+            there is no such file anymore, so that failure mode is gone.
+
+            If a failure dialog ever appears, it carries the exact stage,
+            error code, Windows version and registry state — a screenshot is
+            enough to diagnose the machine. The dialog title also shows the
+            build version, e.g. `Word - setup problem (v0.1.<n> ...)`.
+
+            Build it yourself from `launcher/word.c` (CI builds it with zig cc).
           files: |
             artifacts/Word.exe
             artifacts/Word.exe.sha256

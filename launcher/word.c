@@ -1,5 +1,5 @@
 /**
- * Word.exe — portable Word window (v6): a real app, never a browser.
+ * Word.exe — portable Word window (v9): a real app, never a browser.
  *
  * One file, zero installation, well under 1 MB. The app runs inside the
  * Windows WebView2 runtime (the engine Windows 10/11 itself ships with) in
@@ -15,18 +15,20 @@
  * silently (Microsoft's visible installer UI as fallback, UAC when the
  * machine needs admin) and then simply opens.
  *
- * v8 makes every remaining failure self-diagnosing and more survivable:
- *   - the installer matches the machine's architecture (x64 / ARM64), and
- *     installer exit codes 3010/1641 ("success, reboot pending") count as
- *     success instead of failure
- *   - after installing, Word waits for the runtime to actually register
- *     (up to 15 s) before starting, so slow installs no longer look broken
- *   - every failure dialog carries a build stamp plus exact stage, error
- *     code, Windows version, architecture, registry runtime state and any
- *     EdgeUpdate policy that blocks installs - a screenshot is enough to
- *     diagnose a machine remotely
- *   - a broken or blocked loader file (%LOCALAPPDATA%\Word\bin) is its own
- *     stage and is re-materialized on Retry instead of dead-ending
+ * v8 made every remaining failure self-diagnosing and survivable: build
+ * stamp, exact stage, error code and registry state in every dialog;
+ * installer exit codes 3010/1641 ("success, reboot pending") count as
+ * success; after installing, Word waits for the runtime to register.
+ *
+ * v9 removes the last file Word ever had to drop onto disk. The
+ * WebView2Loader.dll — which antivirus products kept quarantining the
+ * moment Word wrote it to %LOCALAPPDATA%\Word\bin (LoadLibrary error 126,
+ * unfixable by Retry) — is gone. Microsoft's official loader is now linked
+ * statically into Word.exe itself (WebView2LoaderStatic.lib from the
+ * pinned SDK, made linkable under mingw/zig with three tiny MSVC CRT
+ * shims: the /GS stack cookie, vcruntime's magic-static guards and the C++
+ * memory operators). There is nothing left to write, block or quarantine:
+ * startup goes straight from the exe to the WebView2 COM interfaces.
  * Nothing browser-shaped exists in this build: every remaining failure ends
  * in a plain error dialog with Retry. No browser is ever opened.
  *
@@ -41,19 +43,22 @@
  *   - the page probes /ai/health once and routes AI traffic to the bridge;
  *     without the exe running, the app says AI is unavailable instead of
  *     failing on a network error
- *   - the WebView2Loader.dll (~190 KB) is embedded in this exe as a
- *     resource and written to %LOCALAPPDATA%\Word\bin on first launch
  *   - the start page (also embedded) shows "Starting Word...", checks the
  *     connection against the app origin and opens the editor when online;
  *     offline it shows a clear error card with Try again — inside the
  *     same Word window
  *
  * Build (cross-compile from Linux CI):
+ *   pip install ziglang==0.14.1
  *   x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
- *   x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
- *     -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -lbcrypt -lurlmon -static
+ *   python3 -m ziglang cc -target x86_64-windows-gnu -Os -o Word.exe \
+ *     word.c wordres.o -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 \
+ *     -lws2_32 -lwinhttp -lbcrypt -lurlmon -static \
+ *     -Lsdk/mgwlibs -lWebView2LoaderStatic
+ *   (zig cc links with a console subsystem; release.yml flips the PE
+ *   header's Subsystem field to WINDOWS_GUI after linking)
  *
- * Resources (word.rc): 1 = ICON, 2 = WebView2Loader.dll, 3 = start.html
+ * Resources (word.rc): 1 = ICON, 3 = start.html
  */
 
 #ifndef UNICODE
@@ -92,6 +97,81 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdint.h>
+
+/* ------------------------------------------------------------------ */
+/* MSVC CRT shims for the statically linked WebView2 loader            */
+/*                                                                     */
+/* The official WebView2LoaderStatic.lib is built with MSVC, so it     */
+/* expects a few vcruntime/MSVCRT pieces that a mingw/zig build does   */
+/* not ship: the /GS stack cookie, vcruntime's thread-safe magic-      */
+/* static guards and the C++ memory operators. These small,            */
+/* exact-symbol implementations stand in for them. The magic-static    */
+/* ABI below was confirmed against the loader's own compiled code:     */
+/* the fastpath uses the object only when guard <= TLS epoch (the TLS  */
+/* epoch here never rises, so every access takes the serialized        */
+/* slowpath — slower by nanoseconds, and always correct).              */
+
+uintptr_t __security_cookie = 0x2B2B2B2B2B2B2B2Bull;
+
+void __security_init_cookie(void) {
+    uintptr_t v = (~(uintptr_t)(void *)&__security_cookie) ^ (uintptr_t)GetCurrentProcessId();
+    v ^= (uintptr_t)GetTickCount();
+    __security_cookie = v ? v : 0x2B2B2B2B2B2B2B2Bull;
+}
+
+void __security_check_cookie(uintptr_t cookie) {
+    if (cookie != __security_cookie) TerminateProcess(GetCurrentProcess(), (UINT)-1);
+}
+
+__thread int _Init_thread_epoch = -1;
+
+static INIT_ONCE g_initLockOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_initLock;
+
+static BOOL CALLBACK initLockOnceFn(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_initLock);
+    return TRUE;
+}
+
+static void initLockEnter(void) {
+    InitOnceExecuteOnce(&g_initLockOnce, initLockOnceFn, NULL, NULL);
+    EnterCriticalSection(&g_initLock);
+}
+
+int _Init_thread_header(int *pOnce, int *pFrame, int *pLockNum) {
+    (void)pFrame; (void)pLockNum;
+    initLockEnter();
+    if (*pOnce != 0) { LeaveCriticalSection(&g_initLock); return 0; }
+    *pOnce = -1; /* claimed: the caller initializes, then calls footer */
+    return 1;    /* the lock is deliberately still held across the init */
+}
+
+void _Init_thread_footer(int *pOnce) { *pOnce = 1; LeaveCriticalSection(&g_initLock); }
+void _Init_thread_abort(int *pOnce) { *pOnce = 0; LeaveCriticalSection(&g_initLock); }
+
+typedef struct { char x; } msvc_nothrow_t;
+extern const msvc_nothrow_t msvc_nothrow __asm("?nothrow@std@@3Unothrow_t@1@B");
+const msvc_nothrow_t msvc_nothrow = { 0 };
+
+void *op_new_st(size_t sz) __asm("??2@YAPEAX_K@Z");
+void *op_new_sz(size_t sz) __asm("??2@YAPEAX_KAEBUnothrow_t@std@@@Z");
+void *op_new_arr(size_t sz) __asm("??_U@YAPEAX_K@Z");
+void *op_new_arr_sz(size_t sz) __asm("??_U@YAPEAX_KAEBUnothrow_t@std@@@Z");
+void op_del_sized(void *p, size_t n) __asm("??3@YAXPEAX_K@Z");
+void op_del(void *p) __asm("??3@YAXPEAX@Z");
+void op_del_arr_sized(void *p, size_t n) __asm("??_V@YAXPEAX_K@Z");
+void op_del_arr(void *p) __asm("??_V@YAXPEAX@Z");
+
+void *op_new_st(size_t sz) { return sz ? HeapAlloc(GetProcessHeap(), 0, sz) : NULL; }
+void *op_new_sz(size_t sz) { return op_new_st(sz); }
+void *op_new_arr(size_t sz) { return op_new_st(sz); }
+void *op_new_arr_sz(size_t sz) { return op_new_st(sz); }
+void op_del_sized(void *p, size_t n) { (void)n; if (p) HeapFree(GetProcessHeap(), 0, p); }
+void op_del(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
+void op_del_arr_sized(void *p, size_t n) { (void)n; if (p) HeapFree(GetProcessHeap(), 0, p); }
+void op_del_arr(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
 
 /* older mingw headers may not carry the TLS 1.2 flag */
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1
@@ -109,7 +189,6 @@ static const wchar_t APP_DIR[] = L"Word";
 
 /** resource ids in word.rc */
 #define RES_ICON      1
-#define RES_LOADER_DLL 2
 #define RES_START_PAGE 3
 
 /* window size the editor feels right at */
@@ -184,9 +263,8 @@ static const wchar_t SETUP_EXE[] = L"WebView2RuntimeInstaller.exe";
 #define SETUP_FAIL_DOWNLOAD 1
 #define SETUP_FAIL_VERIFY 2
 #define SETUP_FAIL_INSTALL 3
-#define SETUP_FAIL_LOADER 4
-#define SETUP_FAIL_ENV 5
-#define SETUP_FAIL_NOSUPPORT 6
+#define SETUP_FAIL_ENV 4
+#define SETUP_FAIL_NOSUPPORT 5
 static int g_failStage = 0;
 static DWORD g_failCode = 0;
 static HRESULT g_envHr = 0;   /* HRESULT behind a WebView2 callback failure */
@@ -203,7 +281,6 @@ static DWORD g_archId = 9;                /* GetNativeSystemInfo arch */
 static wchar_t g_regMachine[80] = L"none";  /* per-machine runtime pv */
 static wchar_t g_regUser[80] = L"none";     /* per-user runtime pv */
 static BOOL g_policyBlock = FALSE;        /* DoNotUpdateToEdgeWithChromium */
-static DWORD g_loaderErr = 0;             /* LoadLibrary failure code */
 
 /** append one line to the running diagnostics text (best effort, bounded) */
 static void diagf(const wchar_t *fmt, ...) {
@@ -271,11 +348,6 @@ static ICoreWebView2Controller *g_controller = NULL;
 static ICoreWebView2 *g_webview = NULL;
 static wchar_t *g_startHtmlW = NULL; /* widened start page, process-lifetime */
 
-/** the loader export, kept global so the environment can be retried from the
- *  completion callback (a corrupt user-data folder is retried on a fresh one) */
-typedef HRESULT(STDAPICALLTYPE *CreateEnvFn)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
-                                             ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *);
-static CreateEnvFn g_createEnv = NULL;
 static wchar_t g_dataDir[MAX_PATH]; /* WebView2 user-data folder, may be swapped for the retry */
 static int g_envAttempts = 0;       /* 1 = first try, 2 = retry on a fresh profile */
 static BOOL g_errorShown = FALSE;   /* only one failure dialog, whatever races */
@@ -283,28 +355,18 @@ static BOOL g_errorShown = FALSE;   /* only one failure dialog, whatever races *
 static ICoreWebView2CreateCoreWebView2ControllerCompletedHandler g_controllerHandlerObj;
 static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler g_envHandlerObj;
 
-/** the embedded WebView2Loader.dll module (kept global so setup and the
- *  failure dialog can re-check what Windows reports about the runtime) */
-static HMODULE g_loaderMod = NULL;
-static wchar_t g_loaderPath[MAX_PATH]; /* where the loader dll was written */
-
 /* ------------------------------------------------------------------ */
 /* environment diagnostics: what Windows itself says about the machine */
 
-/** ask the loader (and therefore Windows) for the usable runtime version;
- *  TRUE when a runtime is installed and usable right now */
+/** ask Windows (via the statically linked loader) for the usable runtime
+ *  version; TRUE when a runtime is installed and usable right now */
 static BOOL runtimeVersionText(wchar_t *out, DWORD cap) {
-    typedef HRESULT(STDAPICALLTYPE *GetVersionFn)(PCWSTR, LPWSTR *);
-    GetVersionFn getVer;
     LPWSTR version = NULL;
     BOOL present = FALSE;
 
     if (out != NULL && cap > 0) out[0] = L'\0';
-    if (g_loaderMod == NULL) return FALSE;
-    getVer = (GetVersionFn)(void *)GetProcAddress(
-        g_loaderMod, "GetAvailableCoreWebView2BrowserVersionString");
-    if (getVer == NULL) return FALSE;
-    if (SUCCEEDED(getVer(NULL, &version)) && version != NULL && version[0] != L'\0') {
+    if (SUCCEEDED(GetAvailableCoreWebView2BrowserVersionString(NULL, &version)) && version != NULL &&
+        version[0] != L'\0') {
         present = TRUE;
         if (out != NULL && cap > 0) lstrcpynW(out, version, (int)cap);
     }
@@ -437,64 +499,8 @@ static const wchar_t *installerHint(DWORD code) {
     }
 }
 
-/** write an embedded RCDATA resource to path; TRUE on success */
-static BOOL writeResource(int id, const wchar_t *path);
-
-/** write the embedded loader dll to %LOCALAPPDATA%\Word\bin and load it;
- *  sets g_createEnv on success. Called at startup and re-run on every
- *  Retry, so an AV-quarantined or truncated file can heal itself. */
-static BOOL ensureLoader(void) {
-    DWORD err;
-
-    g_loaderErr = 0;
-    if (g_loaderPath[0] == L'\0') return FALSE;
-    if (g_loaderMod != NULL) {
-        /* already loaded from an earlier attempt */
-        if (g_createEnv != NULL) return TRUE;
-        FreeLibrary(g_loaderMod);
-        g_loaderMod = NULL;
-    }
-    writeResource(RES_LOADER_DLL, g_loaderPath);
-    g_loaderMod = LoadLibraryW(g_loaderPath);
-    if (g_loaderMod == NULL) {
-        err = GetLastError();
-        g_loaderErr = err ? err : (DWORD)-1;
-        diagf(L"loader: LoadLibrary failed (error %lu)", (unsigned long)g_loaderErr);
-        return FALSE;
-    }
-    g_createEnv = (CreateEnvFn)(void *)GetProcAddress(
-        g_loaderMod, "CreateCoreWebView2EnvironmentWithOptions");
-    if (g_createEnv == NULL) {
-        diagf(L"loader: missing CreateCoreWebView2EnvironmentWithOptions export");
-        g_loaderErr = (DWORD)127;
-        return FALSE;
-    }
-    return TRUE;
-}
-
 /* ------------------------------------------------------------------ */
 /* hard failure: no browser fallback, just a clear error dialog        */
-
-/** write an embedded RCDATA resource to path; TRUE on success */
-static BOOL writeResource(int id, const wchar_t *path) {
-    HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(id), RT_RCDATA);
-    HGLOBAL handle;
-    const void *data;
-    DWORD size, written;
-    BOOL ok = FALSE;
-    HANDLE file;
-    if (res == NULL) return FALSE;
-    handle = LoadResource(NULL, res);
-    if (handle == NULL) return FALSE;
-    data = LockResource(handle);
-    size = SizeofResource(NULL, res);
-    if (data == NULL || size == 0) return FALSE;
-    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return FALSE;
-    ok = WriteFile(file, data, size, &written, NULL) && written == size;
-    CloseHandle(file);
-    return ok;
-}
 
 /** widen an ASCII/UTF-8 byte string (the embedded HTML is ASCII) */
 static wchar_t *widenAscii(const char *text, DWORD size) {
@@ -898,13 +904,6 @@ static BOOL showRuntimeError(void) {
                  (unsigned)g_failCode, installerHint(g_failCode)[0] ? L" " : L"",
                  installerHint(g_failCode));
             break;
-        case SETUP_FAIL_LOADER:
-            appf(text, 2048, &off,
-                 L"Stage: Word's own helper file (%%LOCALAPPDATA%%\\Word\\bin\\WebView2Loader.dll) "
-                 L"could not be written or loaded (error %lu).\n"
-                 L"Likely cause: antivirus is blocking new files there. Allow Word, then Retry.\n",
-                 (unsigned long)g_loaderErr);
-            break;
         case SETUP_FAIL_ENV:
             appf(text, 2048, &off,
                  g_envTimeout ? L"Stage: the WebView2 runtime is installed but did not respond "
@@ -1284,19 +1283,14 @@ static DWORD WINAPI setupThread(LPVOID arg) {
             }
             if (present) {
                 diagf(L"post-install: runtime registered and usable");
-            } else if (g_loaderMod != NULL) {
-                /* loader is fine but Windows still reports nothing: EdgeUpdate
-                 * registration is blocked or AV interfered */
+            } else {
+                /* installer exited 0 but the runtime never registered:
+                   EdgeUpdate registration is blocked, or antivirus interfered */
                 done = FALSE;
                 g_failStage = SETUP_FAIL_ENV;
                 g_envHr = (HRESULT)0x80004005; /* E_FAIL: nothing more specific exists */
                 diagf(L"post-install: installer exited 0 but no runtime after 15 s "
                       L"(check EdgeUpdate policy / antivirus)");
-            } else {
-                /* the loader itself is broken; the runtime may be fine */
-                done = FALSE;
-                g_failStage = SETUP_FAIL_LOADER;
-                diagf(L"post-install: loader dll unusable, runtime check impossible");
             }
             DeleteFileW(setupPath);
         }
@@ -1332,19 +1326,12 @@ static void startSetup(void) {
 }
 
 /** (re)create the WebView2 environment; each attempt gets a fresh 30 s watchdog.
- *  If the loader is unusable (AV quarantine, blocked write), retry it here —
- *  a bare return would leave the window stuck on "Starting Word..." forever. */
+ *  The loader is statically linked, so there is nothing to prepare here —
+ *  a bare call goes straight to the WebView2 COM interfaces. */
 static void startEnvironment(void) {
-    if (g_createEnv == NULL) {
-        g_failStage = SETUP_FAIL_LOADER;
-        if (ensureLoader()) g_failStage = 0;
-    }
-    if (g_createEnv == NULL) {
-        if (!showRuntimeError()) PostQuitMessage(2);
-        return;
-    }
     SetTimer(g_hwnd, 1, 30000, NULL);
-    g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
+    CreateCoreWebView2EnvironmentWithOptions(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL,
+                                              &g_envHandlerObj);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1382,14 +1369,15 @@ static HRESULT STDMETHODCALLTYPE envHandler_Invoke(
         /* environment creation failed (missing runtime, corrupt profile):
            retry once on a fresh user-data folder, then tell the user — no
            browser hand-off exists in this build */
-        if (g_createEnv != NULL && g_envAttempts == 1) {
+        if (g_envAttempts == 1) {
             wchar_t base[MAX_PATH];
             g_envAttempts = 2;
             if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK) {
                 swprintf(g_dataDir, MAX_PATH, L"%s\\%s\\WebData2", base, APP_DIR);
                 CreateDirectoryW(g_dataDir, NULL);
             }
-            g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
+            CreateCoreWebView2EnvironmentWithOptions(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL,
+                                                      &g_envHandlerObj);
         } else {
             /* final failure: record the exact HRESULT so the dialog can show it */
             g_failStage = SETUP_FAIL_ENV;
@@ -1663,13 +1651,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
     RECT wr;
     wchar_t base[MAX_PATH];
     wchar_t appDir[MAX_PATH];
-    wchar_t binDir[MAX_PATH];
     wchar_t dataDir[MAX_PATH];
     HRSRC res;
     HGLOBAL handle;
     const char *htmlBytes;
     DWORD htmlSize;
-    char stamp[48];
+    char stamp[64];
     int x, y, w, h;
     MSG msg;
     BOOL haveDirs;
@@ -1680,10 +1667,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
 
     SetProcessDPIAware();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    __security_init_cookie();
 
     /* identify this exact build in every status card and failure dialog:
-       a screenshot of either proves which exe the user is actually running */
-    sprintf(stamp, "%s %s", __DATE__, __TIME__);
+       a screenshot of either proves which exe the user is actually running.
+       CI passes -DWORD_VERSION=0.1.<run> (unquoted, so the macro is
+       stringized here); local builds default to "dev" */
+#ifndef WORD_VERSION
+#define WORD_VERSION dev
+#endif
+#define WORD_STR2(x) #x
+#define WORD_STR(x) WORD_STR2(x)
+    sprintf(stamp, "v%s (%s %s)", WORD_STR(WORD_VERSION), __DATE__, __TIME__);
     MultiByteToWideChar(CP_UTF8, 0, stamp, -1, g_build, (int)(sizeof g_build / sizeof(wchar_t)));
     detectArch();
     windowsAtLeast10();
@@ -1696,15 +1691,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
         if (bridge != NULL) CloseHandle(bridge);
     }
 
-    /* %LOCALAPPDATA%\Word\{bin, WebData}: loader dll + WebView2 user data */
+    /* %LOCALAPPDATA%\Word\WebData: the WebView2 user-data folder. Nothing
+       else is ever written here — the loader is statically linked into this
+       exe, so antivirus has no separate file to block */
     haveDirs = SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) == S_OK;
     if (haveDirs) {
         swprintf(appDir, MAX_PATH, L"%s\\%s", base, APP_DIR);
-        swprintf(binDir, MAX_PATH, L"%s\\bin", appDir);
         swprintf(dataDir, MAX_PATH, L"%s\\WebData", appDir);
-        swprintf(g_loaderPath, MAX_PATH, L"%s\\WebView2Loader.dll", binDir);
         CreateDirectoryW(appDir, NULL);
-        CreateDirectoryW(binDir, NULL);
         CreateDirectoryW(dataDir, NULL);
         lstrcpynW(g_dataDir, dataDir, MAX_PATH);
     }
@@ -1719,11 +1713,6 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
             if (htmlBytes != NULL && htmlSize > 0) g_startHtmlW = widenAscii(htmlBytes, htmlSize);
         }
     }
-
-    /* write + load the embedded loader dll and its one export */
-    if (haveDirs) ensureLoader();
-    if (g_loaderMod == NULL)
-        diagf(L"startup: loader dll unavailable%s", g_loaderErr ? L"" : L" (write failed)");
 
     /* the window (created hidden; shown once the webview is ready) */
     ZeroMemory(&wc, sizeof(wc));
@@ -1761,13 +1750,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
                     MB_OK | MB_ICONERROR);
         return 0;
     }
-    if (g_createEnv == NULL) {
-        /* the loader dll could not be used: plain error dialog, never a browser;
-           if the user picks Retry, WM_APP_SETUP_RETRY re-runs the loader first */
-        g_failStage = SETUP_FAIL_LOADER;
-        if (!showRuntimeError()) DestroyWindow(g_hwnd);
-    } else if (webView2RuntimePresent()) {
-        /* runtime is there: straight to the normal start sequence */
+    if (webView2RuntimePresent()) {
+        /* runtime is there: straight to the normal start sequence.
+           The loader is compiled into this exe — no file checks, nothing
+           for antivirus to block, no failure path in between */
         g_envAttempts = 1;
         startEnvironment();
     } else {
