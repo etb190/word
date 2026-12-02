@@ -47,4 +47,4 @@ export { AI_SEARCH_PROVIDERS } from './search-settings'
 /* browser-usable transports: fetch-based providers only (codex loads lazily) */
 export { AiCreditsError, streamForProvider } from './stream'
 export { chatForProvider } from './chat'
-export { defaultAiSettings, resolveAiSettings } from './providers'
+export { defaultAiSettings, fixedProviderConfig, resolveAiSettings } from './providers'

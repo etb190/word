@@ -29,6 +29,7 @@ export type {
 export {
   AI_PROVIDERS,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  FIXED_AI_MODEL,
   GENSPARK_LLM_BASE_URLS,
   MAX_MAX_OUTPUT_TOKENS,
   MIN_MAX_OUTPUT_TOKENS,
@@ -36,6 +37,7 @@ export {
   clampMaxOutputTokens,
   cloudToolsEnabled,
   defaultAiSettings,
+  fixedProviderConfig,
   maxOutputTokensOf,
   resolveAiSettings,
 } from './providers'
