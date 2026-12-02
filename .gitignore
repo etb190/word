@@ -43,3 +43,10 @@ __pycache__/
 _scratch-*
 dist-web/
 release/
+
+# Launcher build artifacts and the WebView2 SDK files CI downloads (pinned
+# version); the EventToken.h shim is committed, these are not.
+/launcher/Word.exe
+/launcher/wordres.o
+/launcher/sdk/WebView2.h
+/launcher/sdk/WebView2Loader.dll

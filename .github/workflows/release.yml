@@ -96,12 +96,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 
-      - name: Build Word.exe (portable launcher)
+      # the native window host links against the official WebView2 SDK:
+      # the loader DLL gets embedded into the exe, the header declares the COM
+      # interfaces. Both are pinned by version; only the EventToken.h shim is
+      # committed to the repo.
+      - name: Fetch the WebView2 SDK (loader + header)
+        run: |
+          curl -sSL -o webview2.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4370.26/microsoft.web.webview2.1.0.4370.26.nupkg"
+          unzip -q webview2.nupkg 'build/native/include/WebView2.h' 'build/native/x64/WebView2Loader.dll' -d webview2sdk
+          cp webview2sdk/build/native/include/WebView2.h launcher/sdk/WebView2.h
+          cp webview2sdk/build/native/x64/WebView2Loader.dll launcher/sdk/WebView2Loader.dll
+
+      - name: Build Word.exe (native WebView2 window host)
         run: |
           cd launcher
           x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
           x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
-            -lshell32 -ladvapi32 -static -Wl,--nxcompat,--dynamicbase,--high-entropy-va
+            -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -static \
+            -Wl,--nxcompat,--dynamicbase,--high-entropy-va
           strip Word.exe || true
           SIZE=$(stat -c%s Word.exe)
           echo "Word.exe = $SIZE bytes"
@@ -137,29 +149,33 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.{0}', github.run_number) }}
-          name: Word clone — portable Word.exe + web app
+          name: Word clone — native Word window + web app
           body: |
-            **One exe. No installation. Under 1 MB.**
+            **One exe. No installation. Under 1 MB. A real app window.**
 
-            - `Word.exe` — portable launcher (~60 KB). Double-click it and a Word
-              start window appears; it checks the connection and opens the app
-              (uses the Edge browser already on your PC). Requires internet —
-              the app itself is served from this repo's GitHub Pages.
+            - `Word.exe` (~280 KB) — double-click it and a native Word window
+              opens (its own window, its own taskbar icon — not a browser).
+              It hosts the editor with the WebView2 engine that ships with
+              Windows 10/11. Requires internet — the app is served from this
+              repo's GitHub Pages.
             - `word-web.zip` — the full web app, for self-hosting or offline
               inspection. Don't open `index.html` from the zip directly (module
               scripts are blocked on `file://`) — double-click `Word.exe` instead.
 
             What you should see when you run `Word.exe`:
 
-            1. a Word-branded start window ("Starting Word... checking connection"),
-            2. it flips to "Connected - opening Word..." and the editor appears.
+            1. a native window titled "Word" appears, showing
+               "Starting Word... checking connection",
+            2. it flips to "Connected - opening Word..." and the editor loads
+               in the same window.
 
             If you see *"Word could not reach the internet"*, the machine is
             offline or something (VPN/proxy/firewall) blocks
             `etb190.github.io` — click **Try again**, or use the
             "open the app in your browser" link on that screen.
-            The launcher runs in its own isolated profile, so it never touches
-            your normal Edge profile, history or settings.
+
+            On very old Windows (no WebView2 runtime, no Edge) the exe falls
+            back to opening the app in a chromeless browser window instead.
 
             Build it yourself from `launcher/word.c` (CI builds it with mingw-w64).
           files: |
