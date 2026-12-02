@@ -10,9 +10,9 @@ export const hu = {
     'Csiszold át a teljes dokumentumot, hogy professzionálisabb hangvételű legyen',
   aiStarterContinue: 'Folytasd az írást ott, ahol a dokumentum abbahagyta',
   aiStarterFillTemplate: 'Keresd meg és töltsd ki a dokumentum helyőrzőit',
-  aiGskLoginBtn: 'Bejelentkezés a Gensparkba',
-  aiGskLoginOk: 'Bejelentkezve a Gensparkba',
-  aiPanelTitle: 'Genspark',
+  aiGskLoginBtn: 'Bejelentkezés a AIba',
+  aiGskLoginOk: 'Bejelentkezve a AIba',
+  aiPanelTitle: 'AI',
   aiOpenAssistant: 'AI-asszisztens megnyitása',
   aiSummarizeBtn: 'AI-összefoglalás',
   aiSummarizePrompt: 'Foglald össze a dokumentum fő tartalmát és legfontosabb pontjait',
@@ -126,8 +126,7 @@ export const hu = {
   aiOverloadedError: 'Az AI-szolgáltatás jelenleg elfoglalt — próbáld újra egy pillanat múlva',
   aiNetworkError:
     'Hálózati probléma: nem sikerült elérni az AI-szolgáltatást. Ellenőrizd a kapcsolatot, és próbáld újra',
-  aiCreditsExhausted:
-    'Elfogytak a Genspark-kreditjeid. Töltsd fel az egyenlegedet a genspark.ai/pricing oldalon, majd próbáld újra',
+  aiCreditsExhausted: 'Elfogytak az AI-kreditjeid. Töltsd fel az egyenlegedet, majd próbáld újra',
   aiSumReadAttachment: 'Melléklet elolvasva',
   aiSumImageAttachment: 'Képmelléklet: {name}',
   aiSumRead: '{name} elolvasva',

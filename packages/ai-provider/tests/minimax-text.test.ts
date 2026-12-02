@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chatForProvider } from '../src/chat'
 import {
   AI_PROVIDERS,
+  FIXED_AI_MODEL,
   activeProvider,
   defaultAiSettings,
   resolveAiSettings,
@@ -24,7 +25,8 @@ describe('MiniMax text choices', () => {
         defaultAiSettings(),
       )
       expect(settings.providers.minimax.model).toBe(model)
-      expect(activeProvider(settings)).toBe('minimax')
+      // routing is fixed: the stored pick survives in its slot but never activates
+      expect(activeProvider(settings)).toBe('custom')
     }
     expect(
       AI_PROVIDERS.find((p) => p.id === 'atlascloud')?.models.filter((id) =>
@@ -64,7 +66,7 @@ describe('MiniMax text choices', () => {
               defaults,
             )
           : defaults
-        const provider = activeProvider(settings)
+        const provider = 'minimax' as const
         expect(
           await chatForProvider(provider, settings.providers[provider], 'system', 'hello'),
         ).toEqual({ ok: true, content: 'ok' })
@@ -87,7 +89,9 @@ describe('MiniMax text choices', () => {
       'https://openrouter.ai/api/v1/chat/completions',
     ],
     ['atlascloud', 'minimaxai/minimax-m3', 'https://api.atlascloud.ai/v1/chat/completions'],
-    ['custom', 'MiniMax-M2.7', 'https://custom.example/v1/chat/completions'],
+    // 'custom' is the fixed backend: the stored endpoint below is dropped and
+    // the slot resolves to the built-in NVIDIA NIM route
+    ['custom', FIXED_AI_MODEL, 'https://integrate.api.nvidia.com/v1/chat/completions'],
   ] as const)('keeps %s model ids and transport contracts', async (provider, model, url) => {
     const fetchMock = vi
       .fn()
@@ -114,12 +118,7 @@ describe('MiniMax text choices', () => {
       defaults,
     )
     expect(
-      await chatForProvider(
-        activeProvider(settings),
-        settings.providers[provider],
-        'system',
-        'hello',
-      ),
+      await chatForProvider(provider, settings.providers[provider], 'system', 'hello'),
     ).toEqual({ ok: true, content: 'ok' })
     expect(fetchMock.mock.calls[0][0]).toBe(url)
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).model).toBe(model)
@@ -144,7 +143,7 @@ describe('MiniMax text choices', () => {
       settings.providers.minimax.apiKey = 'test-key'
       settings.providers.minimax.baseUrl = baseUrl
       await streamForProvider(
-        activeProvider(settings),
+        'minimax',
         settings.providers.minimax,
         'system',
         [

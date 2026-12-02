@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  activeCustomEndpoint,
   customEndpointLabel,
   removeCustomEndpoint,
   resolveCustomEndpoints,
@@ -8,7 +7,7 @@ import {
   upsertCustomEndpoint,
 } from '../src/custom-endpoints'
 import { sanitizeAiSettings } from '../src/ai-settings-guard'
-import { defaultAiSettings, resolveAiSettings } from '../src/providers'
+import { defaultAiSettings, fixedProviderConfig, resolveAiSettings } from '../src/providers'
 import type { AiCustomEndpoint } from '../src/types'
 
 const ollama: AiCustomEndpoint = {
@@ -42,10 +41,16 @@ describe('resolveCustomEndpoints', () => {
     expect(next.providers.custom).toEqual({ apiKey: 'k', model: 'm', baseUrl: 'http://h/v1' })
   })
 
-  it('leaves an unconfigured file without a list', () => {
+  it('seeds a one-entry list from the fixed custom slot, which resolveAiSettings then strips', () => {
+    // raw defaults carry the fixed backend in the slot, so the list seeder fires;
+    // the settings resolver strips the list again — the fixed backend has none
     const next = resolveCustomEndpoints(defaultAiSettings())
-    expect(next.customEndpoints).toBeUndefined()
-    expect(next.customEndpoint).toBeUndefined()
+    expect(next.customEndpoints).toHaveLength(1)
+    expect(next.customEndpoints![0]).toMatchObject({
+      apiKey: fixedProviderConfig().apiKey,
+      model: fixedProviderConfig().model,
+      baseUrl: fixedProviderConfig().baseUrl,
+    })
   })
 
   it('falls back to the first entry when the active id is stale', () => {
@@ -66,7 +71,7 @@ describe('resolveCustomEndpoints', () => {
     expect(next.customEndpoints!.map((e) => e.id)).toEqual(['a'])
   })
 
-  it('runs as part of resolveAiSettings', () => {
+  it('runs as part of resolveAiSettings and stamps the fixed backend over stored endpoints', () => {
     const stored = {
       provider: 'custom',
       providers: { custom: { apiKey: '', model: 'old', baseUrl: 'http://old/v1' } },
@@ -74,12 +79,10 @@ describe('resolveCustomEndpoints', () => {
       customEndpoint: 'b',
     }
     const settings = resolveAiSettings(stored, defaultAiSettings())
-    expect(settings.providers.custom).toEqual({
-      apiKey: 'k',
-      model: 'gpt-x',
-      baseUrl: gateway.baseUrl,
-    })
-    expect(activeCustomEndpoint(settings)?.id).toBe('b')
+    // a stored endpoint list can never reroute the fixed backend
+    expect(settings.providers.custom).toEqual(fixedProviderConfig())
+    expect(settings.customEndpoints).toBeUndefined()
+    expect(settings.customEndpoint).toBeUndefined()
   })
 })
 

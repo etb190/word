@@ -2,26 +2,34 @@ import { describe, expect, it } from 'vitest'
 import {
   AI_PROVIDERS,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  FIXED_AI_API_KEY,
+  FIXED_AI_BASE_URL,
+  FIXED_AI_MODEL,
   MAX_MAX_OUTPUT_TOKENS,
   MIN_MAX_OUTPUT_TOKENS,
   activeProvider,
   clampMaxOutputTokens,
   cloudToolsEnabled,
   defaultAiSettings,
+  fixedProviderConfig,
   maxOutputTokensOf,
   resolveAiSettings,
 } from '../src/providers'
 import type { AiProviderId } from '../src/types'
 
 describe('defaultAiSettings', () => {
-  it('gives every provider its default model and an empty key by default', () => {
+  it('gives every provider its default model and an empty key, with the fixed backend active', () => {
     const settings = defaultAiSettings()
-    expect(settings.provider).toBe('genspark')
+    expect(settings.provider).toBe('custom')
     for (const meta of AI_PROVIDERS) {
+      if (meta.id === 'custom') continue // the fixed slot carries the built-in backend
       expect(settings.providers[meta.id].apiKey).toBe('')
       expect(settings.providers[meta.id].model).toBe(meta.defaultModel)
     }
-    expect(settings.providers.custom.baseUrl).toBe('')
+    expect(settings.providers.custom).toEqual(fixedProviderConfig())
+    expect(settings.providers.custom.apiKey).toBe(FIXED_AI_API_KEY)
+    expect(settings.providers.custom.model).toBe(FIXED_AI_MODEL)
+    expect(settings.providers.custom.baseUrl).toBe(FIXED_AI_BASE_URL)
     expect(settings.providers.codex.cliPath).toBe('')
     expect(settings.providers.codex.model).toBe('')
     expect(settings.providers.anthropic.baseUrl).toBeUndefined()
@@ -224,28 +232,25 @@ describe('resolveAiSettings', () => {
         defaults,
       )
       expect(resolved.providers.anthropic).toEqual(defaults.providers.anthropic)
-      expect(activeProvider(resolved)).toBe('genspark')
+      expect(activeProvider(resolved)).toBe('custom')
     }
   })
 
-  it('migrates the pre-provider single-endpoint shape into the custom provider', () => {
+  it('stamps the fixed backend over the pre-provider single-endpoint shape', () => {
     const defaults = defaultAiSettings()
     const resolved = resolveAiSettings(
       { apiKey: 'legacy-key', model: 'legacy-model', baseUrl: 'https://legacy.example.com/v1' },
       defaults,
     )
-    expect(resolved.providers.custom).toEqual({
-      apiKey: 'legacy-key',
-      model: 'legacy-model',
-      baseUrl: 'https://legacy.example.com/v1',
-    })
+    // the fixed backend wins over anything a legacy file carried
+    expect(resolved.providers.custom).toEqual(fixedProviderConfig())
     // untouched providers keep their defaults
     expect(resolved.providers.anthropic).toEqual(defaults.providers.anthropic)
   })
 
-  it('defaults the legacy base URL to the OpenAI endpoint when omitted', () => {
+  it('the fixed backend owns the custom slot regardless of the legacy base URL', () => {
     const resolved = resolveAiSettings({ apiKey: 'legacy-key' }, defaultAiSettings())
-    expect(resolved.providers.custom.baseUrl).toBe('https://api.openai.com/v1')
+    expect(resolved.providers.custom.baseUrl).toBe(FIXED_AI_BASE_URL)
   })
 
   it('merges stored multi-provider settings over the defaults, provider by provider', () => {
@@ -259,7 +264,8 @@ describe('resolveAiSettings', () => {
       },
       defaults,
     )
-    expect(resolved.provider).toBe('gemini')
+    // routing is fixed: the stored pick survives in its slot but never activates
+    expect(resolved.provider).toBe('custom')
     expect(resolved.providers.gemini).toEqual({
       apiKey: 'stored-gemini-key',
       model: 'gemini-2.5-pro',
@@ -344,7 +350,6 @@ describe('resolveAiSettings', () => {
       {
         providers: {
           deepseek: { apiKey: ' sk-user\n', model: ' deepseek-v4-pro ' },
-          custom: { apiKey: 'k', model: ' m ', baseUrl: ' http://localhost:1234/v1 ' },
         } as never,
       },
       defaultAiSettings(),
@@ -352,8 +357,8 @@ describe('resolveAiSettings', () => {
     expect(resolved.providers.deepseek.apiKey).toBe('sk-user')
     expect(resolved.providers.deepseek.model).toBe('deepseek-v4-pro')
     expect(resolved.providers.deepseek.baseUrl).toBeUndefined()
-    expect(resolved.providers.custom.model).toBe('m')
-    expect(resolved.providers.custom.baseUrl).toBe('http://localhost:1234/v1')
+    // the fixed slot ignores stored values entirely
+    expect(resolved.providers.custom).toEqual(fixedProviderConfig())
   })
 
   it('still remaps retired model ids padded with whitespace', () => {
@@ -368,7 +373,7 @@ describe('resolveAiSettings', () => {
     expect(resolved.providers.deepseek.model).toBe('deepseek-flash')
   })
 
-  it('trims the legacy single-endpoint key and base URL too', () => {
+  it('stamps the fixed backend over a legacy single-endpoint file', () => {
     const resolved = resolveAiSettings(
       {
         apiKey: ' legacy-key ',
@@ -377,9 +382,7 @@ describe('resolveAiSettings', () => {
       },
       defaultAiSettings(),
     )
-    expect(resolved.providers.custom.apiKey).toBe('legacy-key')
-    expect(resolved.providers.custom.model).toBe('legacy-model')
-    expect(resolved.providers.custom.baseUrl).toBe('https://legacy.example.com/v1')
+    expect(resolved.providers.custom).toEqual(fixedProviderConfig())
   })
 
   it('carries a stored output cap and clamps a hand-edited one', () => {
@@ -428,79 +431,21 @@ describe('clampMaxOutputTokens', () => {
 })
 
 describe('activeProvider', () => {
-  it('honors a configured BYOK provider and falls back to genspark otherwise', () => {
-    const settings = defaultAiSettings()
-    expect(activeProvider(settings)).toBe('genspark')
+  it('always resolves to the fixed backend, whatever the settings file says', () => {
+    expect(activeProvider(defaultAiSettings())).toBe('custom')
 
-    settings.provider = 'kimi'
-    expect(activeProvider(settings)).toBe('genspark') // no key yet
-    settings.providers.kimi.apiKey = 'sk-user'
-    expect(activeProvider(settings)).toBe('kimi')
-  })
+    const kimi = defaultAiSettings()
+    kimi.provider = 'kimi'
+    kimi.providers.kimi.apiKey = 'sk-user'
+    expect(activeProvider(kimi)).toBe('custom')
 
-  it('requires a base URL for providers that declare needsBaseUrl', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'custom'
-    settings.providers.custom.apiKey = 'k'
-    expect(activeProvider(settings)).toBe('genspark')
-    settings.providers.custom.baseUrl = 'http://localhost:1234/v1'
-    expect(activeProvider(settings)).toBe('genspark') // custom's default model is empty
-    settings.providers.custom.model = 'my-model'
-    expect(activeProvider(settings)).toBe('custom')
-  })
+    const unknown = defaultAiSettings()
+    unknown.provider = 'nonsense' as AiProviderId
+    expect(activeProvider(unknown)).toBe('custom')
 
-  it('allows keyless custom endpoints for local servers', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'custom'
-    settings.providers.custom.apiKey = ''
-    settings.providers.custom.baseUrl = 'http://localhost:11434/v1'
-    settings.providers.custom.model = 'llama3'
-    expect(activeProvider(settings)).toBe('custom')
-  })
-
-  it('auto-discovers Codex without an API key and preserves an optional override', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'codex'
-    expect(activeProvider(settings)).toBe('codex')
-    settings.providers.codex.cliPath = ' C:\\Tools\\codex.exe '
-    expect(activeProvider(settings)).toBe('codex')
-
-    const resolved = resolveAiSettings(
-      { providers: { codex: settings.providers.codex } as never },
-      defaultAiSettings(),
-    )
-    expect(resolved.providers.codex.cliPath).toBe('C:\\Tools\\codex.exe')
-    expect(resolved.providers.codex.apiKey).toBe('')
-  })
-
-  it('treats whitespace-only keys, URLs, and models as unconfigured', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'kimi'
-    settings.providers.kimi.apiKey = '   '
-    expect(activeProvider(settings)).toBe('genspark')
-    settings.providers.kimi.apiKey = 'sk-user'
-    settings.providers.kimi.model = '  '
-    expect(activeProvider(settings)).toBe('genspark')
-    settings.providers.kimi.model = 'kimi-k2'
-    expect(activeProvider(settings)).toBe('kimi')
-
-    const custom = defaultAiSettings()
-    custom.provider = 'custom'
-    custom.providers.custom.baseUrl = '   '
-    custom.providers.custom.model = 'my-model'
-    expect(activeProvider(custom)).toBe('genspark')
-  })
-
-  it('falls back to genspark for unknown ids from a hand-edited settings file', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'nonsense' as AiProviderId
-    expect(activeProvider(settings)).toBe('genspark')
-  })
-
-  it('genspark never requires a key (injected from the gsk login at request time)', () => {
-    const settings = defaultAiSettings()
-    settings.provider = 'genspark'
-    expect(activeProvider(settings)).toBe('genspark')
+    const genspark = defaultAiSettings()
+    genspark.provider = 'genspark'
+    expect(activeProvider(genspark)).toBe('custom')
   })
 })
 

@@ -21,13 +21,13 @@
 import {
   AiCreditsError,
   DEFAULT_MAX_OUTPUT_TOKENS,
-  activeProvider,
   chatForProvider,
   defaultAiSettings,
   resolveAiSettings,
   streamForProvider,
 } from '@genoffice/ai-provider/browser'
 import type {
+  AiProviderConfig,
   AiSettings,
   AiStreamChunk,
   AiStreamRequest,
@@ -51,8 +51,6 @@ const DOCX_ACCEPT: any = {
   description: 'Word Document',
   accept: { [DOCX_MIME]: ['.docx'] },
 }
-const GENSARK_NOTE =
-  'Genspark cloud AI needs the desktop app (Settings › AI Model works with your own API key here)'
 
 /* ------------------------------------------------------------------ storage */
 
@@ -340,6 +338,67 @@ const ATTACH_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
 
 /* ------------------------------------------------------------- AI streaming */
 
+/**
+ * AI runs on one fixed backend (NVIDIA Nemotron — see the fixed config in
+ * @genoffice/ai-provider). The hosted page cannot reach the NVIDIA gateway
+ * directly: the gateway serves a strict origin allowlist, so every fetch is
+ * refused by CORS. Word.exe therefore hosts a tiny local AI bridge that
+ * injects the API key and forwards the calls. This shim probes the bridge's
+ * known ports once and rewrites the fixed config's base URL onto it; when
+ * the app is not running, AI answers with a clear error instead of a
+ * network failure.
+ */
+const AI_BRIDGE_PORTS = [8791, 8792, 8793, 8794, 8795, 8796, 8797, 8798, 8799]
+const AI_NO_BRIDGE_ERROR =
+  'AI is built into the Word app — start (or restart) Word and try again here'
+
+let aiBridgeProbe: Promise<string | null> | null = null
+let aiBridgeBase: string | null | undefined // undefined = not probed yet
+
+async function probeAiBridge(): Promise<string | null> {
+  for (const port of AI_BRIDGE_PORTS) {
+    try {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 800)
+      const resp = await fetch(`http://127.0.0.1:${port}/ai/health`, {
+        signal: controller.signal,
+      })
+      clearTimeout(timer)
+      if (!resp.ok) continue
+      const data = (await resp.json()) as { bridge?: string }
+      if (data.bridge === 'word') return `http://127.0.0.1:${port}`
+    } catch {
+      /* nothing listens on this port */
+    }
+  }
+  return null
+}
+
+/** single-flight probe; the result is cached for the session (null included) */
+function aiBridgeOnce(): Promise<string | null> {
+  if (aiBridgeBase !== undefined) return Promise.resolve(aiBridgeBase)
+  aiBridgeProbe ??= probeAiBridge().then((base) => {
+    aiBridgeBase = base
+    aiBridgeProbe = null
+    return base
+  })
+  return aiBridgeProbe
+}
+
+/**
+ * The wire config for one AI call: the fixed provider config with its base
+ * URL rewritten onto the local bridge, or the error the UI should show.
+ */
+async function bridgeConfig(
+  settings: AiSettings,
+): Promise<{ config: AiProviderConfig } | { error: string }> {
+  const config = settings.providers?.custom
+  if (!config) return { error: 'AI is not configured' }
+  const bridge = await aiBridgeOnce()
+  if (!bridge) return { error: AI_NO_BRIDGE_ERROR }
+  return { config: { ...config, baseUrl: `${bridge}/v1` } }
+}
+
 const streamChunks = listeners<AiStreamChunk>()
 const activeStreams = new Map<string, AbortController>()
 
@@ -347,20 +406,16 @@ async function runAiStream(
   request: AiStreamRequest,
   send: (chunk: AiStreamChunk) => void,
 ): Promise<void> {
-  const settings: AiSettings | null = resolveAiSettings(request.settings, defaultAiSettings())
-  const provider = activeProvider(settings)
-  const config = settings.providers?.[provider]
-  const { requestId, system, messages } = request
+  const settings: AiSettings = resolveAiSettings(request.settings, defaultAiSettings())
+  const { requestId } = request
+  const resolved = await bridgeConfig(settings)
+  if ('error' in resolved) {
+    send({ requestId, type: 'error', error: resolved.error })
+    return
+  }
+  const config = resolved.config
   const tools = request.tools ?? []
   const maxTokens = request.maxTokens ?? settings.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
-  if (!config || (provider !== 'codex' && provider !== 'genspark' && !config.apiKey)) {
-    send({ requestId, type: 'error', error: 'No API key configured — open Settings › AI Model' })
-    return
-  }
-  if (provider === 'genspark' && !config.apiKey) {
-    send({ requestId, type: 'error', error: GENSARK_NOTE })
-    return
-  }
   const controller = new AbortController()
   activeStreams.set(requestId, controller)
   let lastPing = 0
@@ -372,7 +427,7 @@ async function runAiStream(
   }
   try {
     let stopReason: string | undefined
-    await streamForProvider(provider, config, system, messages, tools, maxTokens, {
+    await streamForProvider('custom', config, request.system, request.messages, tools, maxTokens, {
       signal: controller.signal,
       onDelta: (text) => send({ requestId, type: 'delta', text }),
       onReasoningDelta: (text) => send({ requestId, type: 'reasoning', text }),
@@ -774,18 +829,9 @@ const api: DesktopApi = {
   aiChat: async (request) => {
     try {
       const settings = resolveAiSettings(request.settings, defaultAiSettings())
-      const provider = activeProvider(settings)
-      const config = settings.providers?.[provider]
-      if (!config || (provider !== 'codex' && !config.apiKey)) {
-        return {
-          ok: false,
-          error:
-            provider === 'genspark'
-              ? GENSARK_NOTE
-              : 'No API key configured — open Settings › AI Model',
-        }
-      }
-      const reply = await chatForProvider(provider, config, request.system, request.user)
+      const resolved = await bridgeConfig(settings)
+      if ('error' in resolved) return { ok: false, error: resolved.error }
+      const reply = await chatForProvider('custom', resolved.config, request.system, request.user)
       return { ok: true, content: reply.content }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -807,13 +853,13 @@ const api: DesktopApi = {
     Promise.resolve({
       results: [],
       method: 'error',
-      error: 'Web search needs the desktop app (Genspark login)',
+      error: 'Web search needs the desktop app (the Word launcher)',
     }),
   imageSearch: () =>
     Promise.resolve({
       images: [],
       method: 'error',
-      error: 'Image search needs the desktop app (Genspark login)',
+      error: 'Image search needs the desktop app (the Word launcher)',
     }),
   analyzeMedia: () => Promise.resolve({ error: 'Media analysis needs the desktop app' }),
   fetchImage: async (url) => {
@@ -833,7 +879,7 @@ const api: DesktopApi = {
     }
   },
   aiGenerateImage: () =>
-    Promise.resolve({ error: 'Image generation needs Genspark login in the desktop app' }),
+    Promise.resolve({ error: 'Image generation needs a media provider in the desktop app' }),
 
   pickAttachments: async () => {
     const picked = await pickFile(
@@ -968,12 +1014,11 @@ const aiNamingApi = {
   suggestFileName: async (input: { content: string }) => {
     try {
       const settings = currentAiSettings()
-      const provider = activeProvider(settings)
-      const config = settings.providers?.[provider]
-      if (!config || !config.apiKey) return { ok: false as const, error: 'No API key configured' }
+      const resolved = await bridgeConfig(settings)
+      if ('error' in resolved) return { ok: false as const, error: resolved.error }
       const reply = await chatForProvider(
-        provider,
-        config,
+        'custom',
+        resolved.config,
         'You suggest short file names for documents. Answer with a bare file name only, no extension, no quotes.',
         input.content.slice(0, 4000),
       )

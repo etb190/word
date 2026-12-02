@@ -107,12 +107,12 @@ jobs:
           cp webview2sdk/build/native/include/WebView2.h launcher/sdk/WebView2.h
           cp webview2sdk/build/native/x64/WebView2Loader.dll launcher/sdk/WebView2Loader.dll
 
-      - name: Build Word.exe (native WebView2 window host)
+      - name: Build Word.exe (native WebView2 window host + AI bridge)
         run: |
           cd launcher
           x86_64-w64-mingw32-windres --use-temp-file word.rc wordres.o
           x86_64-w64-mingw32-gcc -Os -s -mwindows -o Word.exe word.c wordres.o \
-            -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -static \
+            -Isdk -lshell32 -ladvapi32 -lole32 -lgdi32 -lws2_32 -lwinhttp -static \
             -Wl,--nxcompat,--dynamicbase,--high-entropy-va
           strip Word.exe || true
           SIZE=$(stat -c%s Word.exe)
@@ -151,13 +151,14 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v0.1.{0}', github.run_number) }}
           name: Word clone — native Word window + web app
           body: |
-            **One exe. No installation. Under 1 MB. A real app window.**
+            **One exe. No installation. Under 1 MB. A real app window — with AI built in.**
 
-            - `Word.exe` (~280 KB) — double-click it and a native Word window
+            - `Word.exe` (~75 KB) — double-click it and a native Word window
               opens (its own window, its own taskbar icon — not a browser).
               It hosts the editor with the WebView2 engine that ships with
-              Windows 10/11. Requires internet — the app is served from this
-              repo's GitHub Pages.
+              Windows 10/11, and runs a local AI engine that the editor talks
+              to on `127.0.0.1`. Requires internet — the app is served from
+              this repo's GitHub Pages.
             - `word-web.zip` — the full web app, for self-hosting or offline
               inspection. Don't open `index.html` from the zip directly (module
               scripts are blocked on `file://`) — double-click `Word.exe` instead.
@@ -167,7 +168,10 @@ jobs:
             1. a native window titled "Word" appears, showing
                "Starting Word... checking connection",
             2. it flips to "Connected - opening Word..." and the editor loads
-               in the same window.
+               in the same window,
+            3. the **AI** button (ribbon, top left) and the AI panel work out
+               of the box — one fixed model (NVIDIA Nemotron), no keys, no
+               sign-in. The AI engine runs inside Word.exe itself.
 
             If you see *"Word could not reach the internet"*, the machine is
             offline or something (VPN/proxy/firewall) blocks
@@ -175,7 +179,8 @@ jobs:
             "open the app in your browser" link on that screen.
 
             On very old Windows (no WebView2 runtime, no Edge) the exe falls
-            back to opening the app in a chromeless browser window instead.
+            back to opening the app in a chromeless browser window instead;
+            a small background copy of the exe keeps the AI engine running.
 
             Build it yourself from `launcher/word.c` (CI builds it with mingw-w64).
           files: |

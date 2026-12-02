@@ -2,7 +2,13 @@ import { normalizeCustomProfile } from './custom-profile'
 import { resolveCustomEndpoints } from './custom-endpoints'
 import { defaultAiMediaSettings, resolveAiMediaSettings } from './media'
 import { defaultAiSearchSettings, resolveAiSearchSettings } from './search-settings'
-import type { AiProviderId, AiProviderMeta, AiSettings, LegacyAiSettings } from './types'
+import type {
+  AiProviderConfig,
+  AiProviderId,
+  AiProviderMeta,
+  AiSettings,
+  LegacyAiSettings,
+} from './types'
 
 /**
  * Genspark server-side LLM proxy endpoints. All three protocols share the
@@ -565,10 +571,49 @@ export const AI_PROVIDERS: AiProviderMeta[] = [
 ]
 
 /**
+ * The one fixed AI backend. Word ships a single built-in model — NVIDIA
+ * Nemotron on NVIDIA's OpenAI-compatible NIM gateway (build.nvidia.com).
+ * Nothing here is user-configurable any more: every chat turn resolves to
+ * this config, whatever a settings file or stored preference says.
+ *
+ * The real API key never lives in this bundle. Word.exe carries it inside
+ * its own binary and its local AI bridge injects it on the wire; the key
+ * below is a placeholder the bridge ignores. `FIXED_AI_BASE_URL` is the
+ * direct gateway for desktop main-process paths; the web renderer rewrites
+ * the base onto Word.exe's local bridge at request time, because the NVIDIA
+ * gateway serves a strict origin allowlist that no hosted page passes.
+ */
+export const FIXED_AI_BASE_URL = 'https://integrate.api.nvidia.com/v1'
+export const FIXED_AI_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+export const FIXED_AI_API_KEY = 'word-bridge'
+
+export function fixedProviderConfig(): AiProviderConfig {
+  return {
+    apiKey: FIXED_AI_API_KEY,
+    model: FIXED_AI_MODEL,
+    baseUrl: FIXED_AI_BASE_URL,
+    // the model streams DeepSeek-style reasoning_content and multi-turn tool
+    // use needs it echoed back on assistant turns (live-verified 2026-12-02)
+    profile: { compat: { echoReasoning: true } },
+  }
+}
+
+/** Stamp the fixed backend over any stored provider selection and config. */
+function forceFixedAi(settings: AiSettings): AiSettings {
+  const { customEndpoints: _list, customEndpoint: _active, ...rest } = settings
+  return {
+    ...rest,
+    provider: 'custom',
+    providers: { ...rest.providers, custom: fixedProviderConfig() },
+  }
+}
+
+/**
  * Fresh settings with every provider's default model and an empty key,
  * except providers listed in `defaultApiKeys` (e.g. an app-specific
  * preconfigured Anthropic key). Callers own that policy; this package
- * has no hardcoded keys.
+ * has no hardcoded keys. The active provider and its config are always
+ * the fixed backend, regardless of the defaults merged in here.
  */
 export function defaultAiSettings(
   defaultApiKeys?: Partial<Record<AiProviderId, string>>,
@@ -582,13 +627,13 @@ export function defaultAiSettings(
       cliPath: meta.needsCliPath ? '' : undefined,
     }
   }
-  return {
-    provider: 'genspark',
+  return forceFixedAi({
+    provider: 'custom',
     providers,
     gskToolsEnabled: true,
     media: defaultAiMediaSettings(),
     search: defaultAiSearchSettings(),
-  }
+  })
 }
 
 /** false only on an explicit opt-out; absent (pre-toggle settings files) means on */
@@ -597,31 +642,14 @@ export function cloudToolsEnabled(settings: Pick<AiSettings, 'gskToolsEnabled'>)
 }
 
 /**
- * The stored provider selection is honored only when its config is usable
- * (api-key providers need a key and a model id; custom also needs a base URL).
- * Codex can auto-discover its executable. Anything else — including unknown
- * ids from a hand-edited
- * settings file — falls back to genspark, so a half-filled setup degrades
- * to the signed-in default instead of silently disabling AI.
+ * One fixed backend: every settings object resolves to the built-in custom
+ * endpoint. The config itself is forced onto `providers.custom` by
+ * `defaultAiSettings` / `resolveAiSettings`, so a stored selection, a
+ * hand-edited settings file, or a half-filled setup can never route AI
+ * anywhere else.
  */
-export function activeProvider(settings: AiSettings): AiProviderId {
-  const provider = settings.provider
-  if (provider === 'genspark') return 'genspark'
-  const meta = AI_PROVIDERS.find((m) => m.id === provider)
-  const config = settings.providers?.[provider]
-  if (!meta || !config) return 'genspark'
-  if (meta.needsCliPath) return provider
-  // Trim-aware: in-memory settings bypass the trimConfigs applied to
-  // persisted files, and a whitespace-only key/URL/model is a 401, not a config.
-  if (!config.model?.trim()) return 'genspark'
-  if (meta.needsBaseUrl) {
-    // Custom OpenAI-compatible endpoints (Ollama, LM Studio, vLLM) accept
-    // anonymous requests: base URL + model suffice, the key stays optional.
-    if (!config.baseUrl?.trim()) return 'genspark'
-    return provider
-  }
-  if (!config.apiKey?.trim()) return 'genspark'
-  return provider
+export function activeProvider(_settings: AiSettings): AiProviderId {
+  return 'custom'
 }
 
 /**
@@ -736,6 +764,8 @@ function migrateRetiredModels(providers: AiSettings['providers']): AiSettings['p
  * pre-provider shape (a single OpenAI-compatible endpoint) into the
  * "custom" provider slot. `stored` is whatever the caller read from its
  * settings file (already JSON-parsed); this function does no file I/O.
+ * The result is always stamped with the fixed backend: stored provider
+ * picks, custom endpoint lists and stored `custom` configs are dropped.
  */
 export function resolveAiSettings(stored: unknown, defaults: AiSettings): AiSettings {
   const settings = (isRecord(stored) ? stored : {}) as Partial<AiSettings> & LegacyAiSettings
@@ -748,28 +778,30 @@ export function resolveAiSettings(stored: unknown, defaults: AiSettings): AiSett
         baseUrl: str(settings.baseUrl) || 'https://api.openai.com/v1',
       }
     }
-    return resolveCustomEndpoints(defaults)
+    return forceFixedAi(resolveCustomEndpoints(defaults))
   }
-  return resolveCustomEndpoints({
-    provider: settings.provider ?? defaults.provider,
-    customEndpoints: settings.customEndpoints,
-    customEndpoint: settings.customEndpoint,
-    // Trim before migrating: a pasted " deepseek-reasoner " must still hit
-    // the retired-id remap instead of being sent to the API verbatim.
-    providers: migrateRetiredModels(
-      trimConfigs(mergeProviderConfigs(defaults.providers, storedProviders)),
-    ),
-    gskToolsEnabled: settings.gskToolsEnabled ?? defaults.gskToolsEnabled ?? true,
-    media: resolveAiMediaSettings(settings.media ?? defaults.media),
-    search: resolveAiSearchSettings(settings.search ?? defaults.search),
-    // clamped on read: a hand-edited settings file with an absurd cap must not be
-    // forwarded to the endpoint verbatim
-    ...(settings.maxOutputTokens !== undefined || defaults.maxOutputTokens !== undefined
-      ? {
-          maxOutputTokens: clampMaxOutputTokens(
-            settings.maxOutputTokens ?? defaults.maxOutputTokens,
-          ),
-        }
-      : {}),
-  })
+  return forceFixedAi(
+    resolveCustomEndpoints({
+      provider: settings.provider ?? defaults.provider,
+      customEndpoints: settings.customEndpoints,
+      customEndpoint: settings.customEndpoint,
+      // Trim before migrating: a pasted " deepseek-reasoner " must still hit
+      // the retired-id remap instead of being sent to the API verbatim.
+      providers: migrateRetiredModels(
+        trimConfigs(mergeProviderConfigs(defaults.providers, storedProviders)),
+      ),
+      gskToolsEnabled: settings.gskToolsEnabled ?? defaults.gskToolsEnabled ?? true,
+      media: resolveAiMediaSettings(settings.media ?? defaults.media),
+      search: resolveAiSearchSettings(settings.search ?? defaults.search),
+      // clamped on read: a hand-edited settings file with an absurd cap must not be
+      // forwarded to the endpoint verbatim
+      ...(settings.maxOutputTokens !== undefined || defaults.maxOutputTokens !== undefined
+        ? {
+            maxOutputTokens: clampMaxOutputTokens(
+              settings.maxOutputTokens ?? defaults.maxOutputTokens,
+            ),
+          }
+        : {}),
+    }),
+  )
 }
