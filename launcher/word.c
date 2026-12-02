@@ -1,19 +1,21 @@
 /**
- * Word.exe — portable Word window (v5): a real app, never a browser.
+ * Word.exe — portable Word window (v6): a real app, never a browser.
  *
  * One file, zero installation, well under 1 MB. The app runs inside the
  * Windows WebView2 runtime (the engine Windows 10/11 itself ships with) in
  * a genuine native window titled "Word" with its own taskbar icon — no
  * browser window, no Edge chrome, no fallback to any browser, ever.
  *
- * v5 removes the last browser code paths: earlier versions launched Edge or
- * Chrome in an --app window whenever WebView2 was slow or failed, and that
- * degraded path kept showing the user "Microsoft Edge" instead of the app.
- * Now every failure ends in a plain error dialog (with a link to install
- * the WebView2 Runtime) — the app window or nothing. A slow WebView2 start
- * also no longer triggers anything: the readiness watchdog just waits
- * longer (30 s) and the environment is retried once on a fresh user-data
- * folder, which recovers the common "corrupt profile after an update" case.
+ * v6 makes the app self-sufficient on machines where the WebView2 runtime is
+ * missing: instead of a dialog that sent the user to a download page (v5's
+ * OK button even opened the default browser), Word now downloads the official
+ * Evergreen bootstrapper from go.microsoft.com over HTTPS, runs its silent
+ * installer (Windows asks for admin approval once when the machine requires
+ * it), waits for it to finish and then simply opens. Nothing browser-shaped
+ * exists in this build: every remaining failure ends in a plain error dialog
+ * with Retry, a slow WebView2 start just waits (30 s), and the environment is
+ * retried once on a fresh user-data folder, which recovers the common
+ * "corrupt profile after an update" case.
  *
  * Local AI bridge: the app's AI runs on one fixed backend (NVIDIA Nemotron
  * on NVIDIA's NIM gateway), and that gateway refuses browser calls from any
@@ -99,6 +101,32 @@ static const wchar_t NVIDIA_CHAT_PATH[] = L"/v1/chat/completions";
 #define REQ_HEAD_MAX 32768
 #define REQ_BODY_MAX (16u * 1024u * 1024u)
 #define BRIDGE_MAX_CONNECTIONS 12
+
+/* ------------------------------------------------------------------ */
+/* one-time runtime setup (v6): Word installs its own WebView2 runtime */
+
+/** official Evergreen bootstrapper redirect for the WebView2 Runtime */
+static const wchar_t SETUP_HOST[] = L"go.microsoft.com";
+static const wchar_t SETUP_PATH[] = L"/fwlink/p/?LinkId=2128703";
+static const wchar_t SETUP_EXE[] = L"WebView2Setup.exe";
+
+/* status updates posted from the setup worker to the UI thread */
+#define WM_APP_SETSTATUS (WM_APP + 0)
+#define WM_APP_SETUP_DONE (WM_APP + 1)
+#define WM_APP_SETUP_RETRY (WM_APP + 2)
+
+#define STATUS_MAX 384
+static wchar_t g_statusText[STATUS_MAX]; /* drawn in the window until the editor covers it */
+static BOOL g_setupRunning = FALSE;      /* one setup worker at a time */
+
+static const wchar_t SETUP_STATUS_START[] =
+    L"Setting up Word...\n\nOne-time download of a Windows component Word needs. No browser is used.";
+static const wchar_t SETUP_STATUS_DOWNLOAD[] =
+    L"Setting up Word (1 of 2)...\n\nDownloading a Windows component Word needs (one time). This may "
+    L"take a moment.";
+static const wchar_t SETUP_STATUS_INSTALL[] =
+    L"Setting up Word (2 of 2)...\n\nInstalling. This can take a few minutes; Windows may ask for "
+    L"permission once.";
 
 static volatile LONG g_bridgeConnections = 0;
 
@@ -500,26 +528,210 @@ static DWORD WINAPI bridgeThread(LPVOID arg) {
 /* ------------------------------------------------------------------ */
 /* hard failure: no browser fallback, just a clear error dialog        */
 
-/** Shown when the WebView2 runtime or the loader cannot be used at all.
- *  There is no browser fallback in this build by design: Word opens in its
- *  own app window or it does not open. OK opens the official runtime
- *  download page (a user-initiated action, only on a broken machine);
- *  Cancel just closes. */
-static void showRuntimeError(void) {
+/** Shown when the WebView2 runtime still cannot be used after the one-time
+ *  setup attempted to install it (or when setup itself was impossible).
+ *  There is no browser fallback in this build by design — Word opens in its
+ *  own app window or it does not open, and nothing here opens a browser
+ *  either (v5's OK button did: that link is gone). Returns TRUE when the
+ *  user chose Retry — the setup + start sequence then runs again. */
+static BOOL showRuntimeError(void) {
     int choice;
-    if (g_errorShown) return;
+    if (g_errorShown) return FALSE;
     g_errorShown = TRUE;
     choice = MessageBoxW(NULL,
                          L"Word could not open its app window because the Windows "
-                         L"WebView2 Runtime is missing or not working.\n\n"
-                         L"Click OK to get the free WebView2 Runtime from microsoft.com, "
-                         L"then run Word again. Word never opens a web browser on its own.",
-                         L"Word", MB_OKCANCEL | MB_ICONWARNING);
-    if (choice == IDOK) {
-        ShellExecuteW(NULL, L"open",
-                      L"https://developer.microsoft.com/microsoft-edge/webview2/", NULL, NULL,
-                      SW_SHOWNORMAL);
+                         L"component it needs (WebView2 Runtime) is missing or not working.\n\n"
+                         L"Word already tried to set it up by itself. Check your internet "
+                         L"connection and click Retry, or Cancel to close Word. "
+                         L"Word never opens a web browser.",
+                         L"Word", MB_RETRYCANCEL | MB_ICONWARNING);
+    if (choice == IDRETRY) {
+        g_errorShown = FALSE;
+        PostMessage(g_hwnd, WM_APP_SETUP_RETRY, 0, 0);
+        return TRUE;
     }
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* one-time setup: fetch + install the WebView2 runtime, then start    */
+
+/** TRUE when a WebView2 runtime is installed and usable right now */
+static BOOL webView2RuntimePresent(HMODULE loaderMod) {
+    typedef HRESULT(STDAPICALLTYPE *GetVersionFn)(PCWSTR, LPWSTR *);
+    GetVersionFn getVer;
+    LPWSTR version = NULL;
+    BOOL present = FALSE;
+
+    if (loaderMod == NULL) return FALSE;
+    getVer = (GetVersionFn)(void *)GetProcAddress(
+        loaderMod, "GetAvailableCoreWebView2BrowserVersionString");
+    if (getVer == NULL) return FALSE;
+    if (SUCCEEDED(getVer(NULL, &version)) && version != NULL && version[0] != L'\0') present = TRUE;
+    if (version != NULL) CoTaskMemFree(version);
+    return present;
+}
+
+/** download the bootstrapper over HTTPS (system proxy honored) and write it
+ *  to destPath; only a real PE file (MZ header) counts as success */
+static BOOL downloadToFile(const wchar_t *host, const wchar_t *path, const wchar_t *destPath) {
+    HINTERNET session = NULL, connect = NULL, request = NULL;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    BYTE *buf = NULL;
+    size_t cap = 0, len = 0;
+    BOOL complete = FALSE, ok = FALSE;
+
+    session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                          WINHTTP_NO_PROXY_BYPASS, 0);
+    if (session == NULL)
+        session = WinHttpOpen(L"Word/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME,
+                              WINHTTP_NO_PROXY_BYPASS, 0);
+    if (session == NULL) goto done;
+    WinHttpSetTimeouts(session, 15000, 15000, 30000, 30000);
+    connect = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (connect == NULL) goto done;
+    request = WinHttpOpenRequest(connect, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (request == NULL) goto done;
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0,
+                            0))
+        goto done;
+    if (!WinHttpReceiveResponse(request, NULL)) goto done;
+
+    cap = 262144;
+    buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, cap);
+    if (buf == NULL) goto done;
+    for (;;) {
+        DWORD avail = 0, got = 0;
+        if (!WinHttpQueryDataAvailable(request, &avail)) break;
+        if (avail == 0) {
+            complete = TRUE;
+            break;
+        }
+        if (len + avail + 1 > cap) {
+            size_t ncap = cap;
+            BYTE *nb;
+            while (ncap < len + avail + 1) ncap *= 2;
+            nb = (BYTE *)HeapReAlloc(GetProcessHeap(), 0, buf, ncap);
+            if (nb == NULL) break;
+            buf = nb;
+            cap = ncap;
+        }
+        if (!WinHttpReadData(request, buf + len, avail, &got) || got == 0) break;
+        len += (size_t)got;
+        if (len > 96u * 1024u * 1024u) break; /* sane ceiling; the bootstrapper is ~2 MB */
+    }
+
+    if (complete && len >= 2 && buf[0] == 'M' && buf[1] == 'Z') {
+        DWORD written = 0;
+        file = CreateFileW(destPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                           NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            ok = WriteFile(file, buf, (DWORD)len, &written, NULL) && written == len;
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        }
+    }
+
+done:
+    if (buf != NULL) HeapFree(GetProcessHeap(), 0, buf);
+    if (!ok) DeleteFileW(destPath);
+    if (request != NULL) WinHttpCloseHandle(request);
+    if (connect != NULL) WinHttpCloseHandle(connect);
+    if (session != NULL) WinHttpCloseHandle(session);
+    return ok;
+}
+
+/** run the bootstrapper's silent install and wait for it to finish. The
+ *  machine-wide install may need admin rights: when the direct launch is
+ *  blocked (ERROR_ELEVATION_REQUIRED), relaunch through the UAC prompt. */
+static BOOL runInstallerSilently(const wchar_t *exePath) {
+    wchar_t cmdline[MAX_PATH + 40];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD code = 1;
+
+    swprintf(cmdline, MAX_PATH + 40, L"\"%s\" /silent /install", exePath);
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof pi);
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        if (GetLastError() == ERROR_ELEVATION_REQUIRED) {
+            SHELLEXECUTEINFOW sei;
+            ZeroMemory(&sei, sizeof sei);
+            sei.cbSize = sizeof sei;
+            sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+            sei.lpVerb = L"runas";
+            sei.lpFile = exePath;
+            sei.lpParameters = L"/silent /install";
+            sei.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&sei) || sei.hProcess == NULL) return FALSE;
+            WaitForSingleObject(sei.hProcess, 15 * 60 * 1000);
+            GetExitCodeProcess(sei.hProcess, &code);
+            CloseHandle(sei.hProcess);
+            return code == 0;
+        }
+        return FALSE;
+    }
+    WaitForSingleObject(pi.hProcess, 15 * 60 * 1000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+/** worker: download -> silent install -> report back; the window stays
+ *  responsive because this runs off the UI thread */
+static DWORD WINAPI setupThread(LPVOID arg) {
+    wchar_t base[MAX_PATH];
+    wchar_t setupPath[MAX_PATH];
+    BOOL installed;
+
+    (void)arg;
+    if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, base) != S_OK) {
+        PostMessage(g_hwnd, WM_APP_SETUP_DONE, 0, 0);
+        return 0;
+    }
+    swprintf(setupPath, MAX_PATH, L"%s\\%s\\%s", base, APP_DIR, SETUP_EXE);
+
+    PostMessage(g_hwnd, WM_APP_SETSTATUS, 1, 0);
+    if (!downloadToFile(SETUP_HOST, SETUP_PATH, setupPath)) {
+        PostMessage(g_hwnd, WM_APP_SETUP_DONE, 0, 0);
+        return 0;
+    }
+    PostMessage(g_hwnd, WM_APP_SETSTATUS, 2, 0);
+    installed = runInstallerSilently(setupPath);
+    DeleteFileW(setupPath);
+    PostMessage(g_hwnd, WM_APP_SETUP_DONE, installed ? 1 : 0, 0);
+    return 0;
+}
+
+/** kick off (or retry) the one-time setup; the Word window becomes visible
+ *  with a status card while the worker downloads and installs */
+static void startSetup(void) {
+    HANDLE t;
+    if (g_hwnd == NULL || g_setupRunning) return;
+    g_setupRunning = TRUE;
+    lstrcpynW(g_statusText, SETUP_STATUS_START, STATUS_MAX);
+    ShowWindow(g_hwnd, SW_SHOWDEFAULT);
+    UpdateWindow(g_hwnd);
+    InvalidateRect(g_hwnd, NULL, TRUE);
+    t = CreateThread(NULL, 0, setupThread, NULL, 0, NULL);
+    if (t != NULL) {
+        CloseHandle(t);
+        return;
+    }
+    g_setupRunning = FALSE;
+    if (!showRuntimeError()) PostQuitMessage(2);
+}
+
+/** (re)create the WebView2 environment; each attempt gets a fresh 30 s watchdog */
+static void startEnvironment(void) {
+    if (g_createEnv == NULL) return;
+    SetTimer(g_hwnd, 1, 30000, NULL);
+    g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,8 +777,10 @@ static HRESULT STDMETHODCALLTYPE envHandler_Invoke(
                 CreateDirectoryW(g_dataDir, NULL);
             }
             g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
+        } else if (showRuntimeError()) {
+            g_envAttempts = 1;
+            startSetup(); /* user chose Retry: run the setup sequence again */
         } else {
-            showRuntimeError();
             PostQuitMessage(2);
         }
     }
@@ -667,11 +881,14 @@ static HRESULT STDMETHODCALLTYPE ctlHandler_Invoke(
             ICoreWebView2_NavigateToString(g_webview, g_startHtmlW);
         }
         KillTimer(g_hwnd, 1);
+        g_statusText[0] = L'\0';
         ShowWindow(g_hwnd, SW_SHOWDEFAULT);
         UpdateWindow(g_hwnd);
         ICoreWebView2Controller_MoveFocus(g_controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    } else if (showRuntimeError()) {
+        g_envAttempts = 1;
+        startSetup();
     } else {
-        showRuntimeError();
         PostQuitMessage(2);
     }
     return S_OK;
@@ -699,6 +916,42 @@ static ICoreWebView2CreateCoreWebView2ControllerCompletedHandler g_controllerHan
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_PAINT: {
+            /* while the editor is not up yet the window can show the one-time
+               setup status (white card, plain text) — a native GDI draw, no
+               browser involved anywhere */
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc, tr;
+            int th;
+            HFONT font, oldFont;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+            if (g_controller == NULL && g_statusText[0] != L'\0') {
+                font = CreateFontW(
+                    -MulDiv(15, GetDeviceCaps(hdc, LOGPIXELSY), 96), 0, 0, 0, FW_NORMAL, FALSE,
+                    FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                oldFont = (HFONT)SelectObject(hdc, font);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(64, 64, 64));
+                tr = rc;
+                tr.left += 48;
+                tr.right -= 48;
+                tr.top = 0;
+                tr.bottom = 0;
+                DrawTextW(hdc, g_statusText, -1, &tr,
+                          DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+                th = tr.bottom - tr.top;
+                tr.top = (rc.top + rc.bottom - th) / 2;
+                tr.bottom = tr.top + th;
+                DrawTextW(hdc, g_statusText, -1, &tr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+                SelectObject(hdc, oldFont);
+                DeleteObject(font);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
         case WM_SIZE:
             if (g_controller != NULL && wParam != SIZE_MINIMIZED) {
                 RECT rc;
@@ -706,12 +959,45 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 ICoreWebView2Controller_put_Bounds(g_controller, rc);
             }
             return 0;
-        case WM_TIMER:
-            /* the runtime never reported back (hung or blocked): tell the
-               user and exit — a browser hand-off no longer exists */
-            if (wParam == 1 && g_controller == NULL) {
-                showRuntimeError();
+        case WM_APP_SETSTATUS: {
+            static const wchar_t *const statuses[] = {
+                SETUP_STATUS_START, SETUP_STATUS_DOWNLOAD, SETUP_STATUS_INSTALL,
+            };
+            if (wParam < 3) {
+                lstrcpynW(g_statusText, statuses[wParam], STATUS_MAX);
+                InvalidateRect(hwnd, NULL, TRUE);
+                UpdateWindow(hwnd);
+            }
+            return 0;
+        }
+        case WM_APP_SETUP_DONE:
+            g_setupRunning = FALSE;
+            if (wParam == 1) {
+                /* runtime installed: straight into the normal start sequence */
+                lstrcpynW(g_statusText, L"Starting Word...", STATUS_MAX);
+                InvalidateRect(hwnd, NULL, TRUE);
+                UpdateWindow(hwnd);
+                g_envAttempts = 1;
+                startEnvironment();
+            } else if (showRuntimeError()) {
+                startSetup();
+            } else {
                 DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_APP_SETUP_RETRY:
+            startSetup();
+            return 0;
+        case WM_TIMER:
+            /* the runtime never reported back (hung or blocked): offer retry */
+            if (wParam == 1 && g_controller == NULL) {
+                KillTimer(hwnd, 1);
+                if (showRuntimeError()) {
+                    g_envAttempts = 1;
+                    startSetup();
+                } else {
+                    DestroyWindow(hwnd);
+                }
             }
             return 0;
         case WM_DESTROY:
@@ -837,15 +1123,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR pCmdLine, int nShow) 
                     MB_OK | MB_ICONERROR);
         return 0;
     }
-    SetTimer(g_hwnd, 1, 30000, NULL);
-
     if (g_createEnv == NULL) {
         /* the loader dll could not be used: plain error dialog, never a browser */
         showRuntimeError();
         DestroyWindow(g_hwnd);
-    } else {
+    } else if (webView2RuntimePresent(loaderMod)) {
+        /* runtime is there: straight to the normal start sequence */
         g_envAttempts = 1;
-        g_createEnv(NULL, g_dataDir[0] ? g_dataDir : NULL, NULL, &g_envHandlerObj);
+        startEnvironment();
+    } else {
+        /* the runtime itself is missing: Word sets it up by itself, once,
+           then opens — the user never leaves the app */
+        startSetup();
     }
 
     /* callbacks arrive while this pumps; WM_DESTROY ends the loop */
