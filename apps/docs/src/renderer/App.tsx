@@ -4248,6 +4248,25 @@ export function App() {
     zoteroControllerRef.current = null
   }, [editor])
 
+  // The host window's activation hands the keyboard back - the page takes the
+  // caret with it: an Alt-Tab away and back must not cost a click to keep
+  // typing. The editor re-claims the keyboard only when nothing of ours holds
+  // it (a form field, a dialog's button, a table cell's in-place edit): a
+  // body-focused activation alone takes the editor back, at the caret the
+  // user left, exactly where the selection stood when the window went away.
+  useEffect(() => {
+    if (!editor) return
+    const reclaim = () => {
+      if (editor.isDestroyed) return
+      const active = document.activeElement
+      if (active && active !== document.body) return
+      if (editor.view.hasFocus()) return
+      editor.commands.focus(undefined, { scrollIntoView: false })
+    }
+    window.addEventListener('focus', reclaim)
+    return () => window.removeEventListener('focus', reclaim)
+  }, [editor])
+
   useEffect(
     () =>
       window.desktop.onZoteroRequest(async (request) => {
