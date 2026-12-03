@@ -35,6 +35,7 @@ import type {
 } from '@genoffice/ai-provider/browser'
 import { mergeDataFromRows } from '@genoffice/docx-engine'
 import { DEFAULT_AI_PANEL_PREFS, type AiPanelPrefs } from '@genoffice/ui'
+import type { ChatMessage } from '@genoffice/project-store'
 import type { DesktopApi, OpenDocxResult } from '../shared/ipc'
 import type { KeyOverrides } from '../shared/keybindings'
 
@@ -121,34 +122,65 @@ async function idbDel(key: string): Promise<void> {
  * the autosave of a never-saved document parks its bytes here instead of
  * putting a dialog in the user's hands. The draft's own law, end to end:
  *
- *   - it saves itself (the autosave tick, window blur, an AI run) — no
- *     dialog, ever, until the user chooses Save themselves
+ *   - it saves itself (the autosave tick, window blur, an AI run, the 2.5s
+ *     post-edit flush) — no dialog, ever, until the user chooses Save
  *   - it survives anything short of the owner's hand: a reload, the app
  *     closing, the machine shutting down — the next launch puts it back
  *   - it dies only when the tab that owns it closes (the docsy2 host runs
- *     __wordHostClosed on the page first), the user saves it on the PC (a
- *     real save), or another file takes its place (an open)
+ *     __wordHostClosed on the page first) or another file takes its place
+ *
+ * The seat is the TAB's, not one unsaved document's: a file the user opened,
+ * a save that landed on the PC — every state the tab reaches rides the same
+ * key with the file's path in it, so a restart puts the tab back exactly the
+ * way it was left, scroll and caret included. That is the 100% state law:
+ * whether the user saved to disk or never did, the tab's document comes back.
  *
  * Each docsy2 word tab lives under its own key: the host opens the app at
- * #wtab=<id>, so two tabs typing two unsaved documents keep two drafts. */
+ * #wtab=<id>, so two tabs typing two documents keep two drafts. */
 
-const DRAFT_IDB_KEY = `draft:${/(?:^|[#&])wtab=(\d+)/.exec(location.hash)?.[1] ?? 'app'}`
+const DRAFT_IDB_KEY = `draft:${wtabId() ?? 'app'}`
+
+/** the host's tab id: the docsy2 deck names every word tab #wtab=<id> */
+function wtabId(): string | null {
+  return /(?:^|[#&])wtab=(\d+)/.exec(location.hash || '')?.[1] ?? null
+}
 
 interface DraftBlob {
   name: string
   bytes: ArrayBuffer
   hash: string
   at: number
+  /** the file this document lives in (an open, a save to the PC) — a draft
+   *  carrying it restores as the file-backed document it is, not pathless */
+  path?: string
+  /** the viewport the reader left: the scroller's position */
+  scroll?: { top: number; left: number }
+  /** the caret's DOM seat: index paths from .ProseMirror down, plus offsets */
+  caret?: { anchor: number[]; anchorOffset: number; head: number[] } | null
 }
 
-async function putDraft(name: string, data: ArrayBuffer): Promise<boolean> {
+async function putDraft(name: string, data: ArrayBuffer, path?: string): Promise<boolean> {
   try {
     const hash = await sha256Hex(new Uint8Array(data))
-    const blob: DraftBlob = { name, bytes: data, hash, at: Date.now() }
+    const blob: DraftBlob = { name, bytes: data, hash, at: Date.now(), ...(path ? { path } : {}) }
     await idbPut(DRAFT_IDB_KEY, blob)
     return true
   } catch {
     return false
+  }
+}
+
+/** the viewport-only re-file: the bytes stay whatever the last push left */
+async function patchDraftViewport(
+  scroll: DraftBlob['scroll'],
+  caret: DraftBlob['caret'],
+): Promise<void> {
+  try {
+    const d = await idbGet<DraftBlob>(DRAFT_IDB_KEY)
+    if (!d?.bytes?.byteLength) return
+    await idbPut(DRAFT_IDB_KEY, { ...d, at: Date.now(), scroll, caret })
+  } catch {
+    /* best-effort */
   }
 }
 
@@ -157,9 +189,179 @@ async function clearDraft(): Promise<void> {
 }
 
 // the host's tab-close hand: docsy2 runs this on a word webview before it
-// closes it — "we got rid of it", the draft's life ends with its tab
-;(window as any).__wordHostClosed = () => {
-  void idbDel(DRAFT_IDB_KEY)
+// closes it — "we got rid of it", the draft's life ends with its tab. The
+// promise rides back to the host: its close script RETURNS it, so the
+// surface only closes after the delete has actually landed.
+;(window as any).__wordHostClosed = () => idbDel(DRAFT_IDB_KEY)
+
+// a deliberate New (or the boot-blank fallback): the tab's document is being
+// replaced — the old seat dies here, or a restart would bring the replaced
+// document back instead of the blank the user asked for
+;(window as any).__wordNewDoc = () => {
+  void clearDraft()
+}
+
+/* the viewport's own pushes: the scroll position and the caret's seat ride
+   the same key as the bytes, captured straight from the live DOM (no editor
+   internals needed) and re-filed with a debounce, so every little change
+   lands with the document */
+
+let viewportTimer = 0
+
+function pushViewportSoon(): void {
+  window.clearTimeout(viewportTimer)
+  viewportTimer = window.setTimeout(() => {
+    const { scroll, caret } = readViewport()
+    void patchDraftViewport(scroll, caret)
+  }, 400)
+}
+
+/** the scroller that moves the pages: the nearest scrollable ancestor of the paper */
+function editorScroller(): HTMLElement | null {
+  const pm = document.querySelector('.ProseMirror')
+  let el: HTMLElement | null = pm ? pm.parentElement : null
+  while (el && el !== document.body) {
+    const style = getComputedStyle(el)
+    const moves =
+      /(auto|scroll|overlay)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 2
+    if (moves) return el
+    el = el.parentElement
+  }
+  return null
+}
+
+/** index-path from .ProseMirror down to a node, and back */
+function nodePathIn(pm: Element, node: Node): number[] | null {
+  const path: number[] = []
+  let cur: Node | null = node
+  while (cur && cur !== pm) {
+    const parent: Node | null = cur.parentNode
+    if (!parent) return null
+    let i = 0
+    for (let sib: Node | null = parent.firstChild; sib; sib = sib.nextSibling) {
+      if (sib === cur) break
+      i++
+    }
+    path.unshift(i)
+    cur = parent
+  }
+  return cur === pm ? path : null
+}
+
+function nodeAtPath(pm: Element, path: number[]): Node | null {
+  let cur: Node = pm
+  for (const i of path) {
+    let sib: Node | null = cur.firstChild
+    for (let k = 0; k < i && sib; k++) sib = sib.nextSibling
+    if (!sib) return null
+    cur = sib
+  }
+  return cur
+}
+
+function editorHasFocus(): boolean {
+  const sel = window.getSelection()
+  const pm = document.querySelector('.ProseMirror')
+  return !!(pm && sel && sel.anchorNode && pm.contains(sel.anchorNode))
+}
+
+function readViewport(): { scroll: DraftBlob['scroll']; caret: DraftBlob['caret'] } {
+  const sc = editorScroller()
+  const scroll = sc ? { top: sc.scrollTop, left: sc.scrollLeft } : undefined
+  const pm = document.querySelector('.ProseMirror')
+  const sel = window.getSelection()
+  let caret: DraftBlob['caret'] = null
+  if (pm && sel && sel.rangeCount > 0 && pm.contains(sel.anchorNode)) {
+    const anchor = nodePathIn(pm, sel.anchorNode as Node)
+    const head = nodePathIn(pm, sel.focusNode as Node)
+    if (anchor && head) caret = { anchor, anchorOffset: sel.anchorOffset, head }
+  }
+  return { scroll, caret }
+}
+
+/** put the viewport back after a draft opened: the scroll finds its page
+    again and the caret lands where the reader left it (a document that
+    changed shape in between clamps the seat, never throws) */
+function restoreViewportSoon(): void {
+  void idbGet<DraftBlob>(DRAFT_IDB_KEY).then((target) => {
+    if (!target) return
+    let tries = 0
+    const tick = () => {
+      tries++
+      const pm = document.querySelector('.ProseMirror')
+      const sc = editorScroller()
+      if (!pm || !sc) {
+        if (tries < 40) window.setTimeout(tick, 250)
+        return
+      }
+      if (target.scroll) sc.scrollTop = target.scroll.top
+      const caret = target.caret
+      if (caret) {
+        try {
+          const anchorNode = nodeAtPath(pm, caret.anchor)
+          const headNode = nodeAtPath(pm, caret.head)
+          if (anchorNode && headNode) {
+            const range = document.createRange()
+            const aOff = Math.min(
+              caret.anchorOffset,
+              anchorNode.nodeType === 3
+                ? (anchorNode as Text).length
+                : anchorNode.childNodes.length || 1,
+            )
+            range.setStart(anchorNode, aOff)
+            if (headNode === anchorNode) range.setEnd(anchorNode, aOff)
+            else range.setEnd(headNode, 0)
+            const sel = window.getSelection()
+            sel?.removeAllRanges()
+            sel?.addRange(range)
+          }
+        } catch {
+          /* a changed document may not hold the old seat — the caret lands at start */
+        }
+      }
+    }
+    window.setTimeout(tick, 200)
+  })
+}
+
+/** tab out, tab back: the caret comes back with the window — the editor
+ *  element takes focus again (the host's MoveFocus only refocuses the
+ *  webview; without this the keystrokes had nowhere to land) */
+function installFocusRestore(): void {
+  window.addEventListener('focus', () => {
+    const pm = document.querySelector<HTMLElement>('.ProseMirror')
+    if (!pm || !document.body.contains(pm)) return
+    if (!editorHasFocus()) restoreViewportSoon()
+    const active = document.activeElement
+    const inField =
+      active &&
+      active !== document.body &&
+      (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')
+    if (!inField && !pm.contains(active)) pm.focus({ preventScroll: true })
+  })
+}
+
+/** the viewport's own pushes: any scroll or selection change re-files the seat */
+function installViewportCapture(): void {
+  window.addEventListener(
+    'scroll',
+    (e) => {
+      const t = e.target
+      if (t instanceof Element && t.contains(document.querySelector('.ProseMirror'))) {
+        pushViewportSoon()
+      }
+    },
+    true,
+  )
+  document.addEventListener('selectionchange', () => {
+    if (editorHasFocus()) pushViewportSoon()
+  })
+  window.addEventListener('pagehide', () => {
+    // last gasp: file the seat as it stands (best-effort; the debounced
+    // pushes above keep the window of loss a fraction of a second)
+    const { scroll, caret } = readViewport()
+    void patchDraftViewport(scroll, caret)
+  })
 }
 
 /* ------------------------------------------------------------------- helpers */
@@ -292,10 +494,10 @@ async function openPickedDocx(picked: PickedFile): Promise<OpenDocxResult> {
   if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
     return { needsPassword: true, path: file.name, name: file.name }
   }
-  // a real file takes the stage: this tab's draft — a never-saved document the
-  // app was holding — has been replaced, and its life ends here (the draft's
-  // own law: it rides until the owner's hand or another file takes its place)
-  await clearDraft()
+  // a real file takes the stage: the tab's seat follows it — the tab's whole
+  // state rides the same key, so a restart puts the tab back exactly the way
+  // it was left (the opened document, whatever the reader had done to it)
+  void putDraft(file.name, bytes.buffer as ArrayBuffer, file.name)
   currentDocPath = file.name
   const dataUrl = URL.createObjectURL(new Blob([bytes], { type: DOCX_MIME }))
   return {
@@ -637,20 +839,30 @@ const api: DesktopApi = {
   docPasswordIntentRevision: () => Promise.resolve(0),
   discardDocPasswordIntents: () => Promise.resolve({ ok: true }),
   consumePendingOpenDocx: async () => {
-    // the draft IS the pending open: a document the app never saved rides its
-    // own tab's key and comes back here on the next launch, until the tab that
-    // owns it closes, the user saves it on the PC, or another file takes its
-    // place — exactly the life the ask spelled out
+    // the draft IS the pending open: the tab's own seat comes back here on the
+    // next launch, exactly as the reader left it — a pathless document keeps
+    // its never-saved life (draft:true), a document the PC holds comes back
+    // file-backed (the seat carries its path), and both restore the viewport
+    // (scroll + caret) once the editor mounts
     const d = await idbGet<DraftBlob>(DRAFT_IDB_KEY)
     if (!d?.bytes?.byteLength) return null
-    return {
-      path: '',
-      name: d.name || 'Draft.docx',
-      dataUrl: URL.createObjectURL(new Blob([d.bytes], { type: DOCX_MIME })),
-      bytes: d.bytes,
-      hash: d.hash || '',
-      draft: true,
-    }
+    restoreViewportSoon()
+    return d.path
+      ? {
+          path: d.path,
+          name: d.name || d.path,
+          dataUrl: URL.createObjectURL(new Blob([d.bytes], { type: DOCX_MIME })),
+          bytes: d.bytes,
+          hash: d.hash || '',
+        }
+      : {
+          path: '',
+          name: d.name || 'Draft.docx',
+          dataUrl: URL.createObjectURL(new Blob([d.bytes], { type: DOCX_MIME })),
+          bytes: d.bytes,
+          hash: d.hash || '',
+          draft: true,
+        }
   },
   consumeNewBlankDoc: () => Promise.resolve(false),
   consumeAiDocContent: () => Promise.resolve(null),
@@ -691,12 +903,20 @@ const api: DesktopApi = {
       await writable.close()
       pushRecent(path)
       currentDocPath = path
+      // the tab's seat follows the file: a restart reopens this exact state
+      void putDraft(path, data, path)
       return { ok: true }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
   },
-  writeRecoveryCopy: () => Promise.resolve({ ok: true }),
+  writeRecoveryCopy: async (path, data) => {
+    // the web build's crash-recovery copy IS the tab's seat: the 30s tick (and
+    // the post-edit flush) serialize the document and hand the bytes here —
+    // every change of a file-backed document rides out even with autosave off
+    await putDraft(path.split(/[\\/]/).pop() || path, data, path)
+    return { ok: true }
+  },
   onTeardown: () => () => {},
   armContextMenu: () => {},
   claimContextMenu: () => {},
@@ -724,6 +944,9 @@ const api: DesktopApi = {
     const result = await openPickedDocx(picked[0])
     if (result === null) return null
     if ('needsPassword' in result) return { ...result, template: true }
+    // a template opens as an UNTITLED document: the tab's seat holds the fresh
+    // document (pathless), not the template file the picker named
+    if ('bytes' in result && result.bytes) void putDraft(result.name, result.bytes)
     return { ...result, template: true, path: '' }
   },
   openDocxDecrypt: () =>
@@ -778,10 +1001,11 @@ const api: DesktopApi = {
   },
 
   saveDocxAs: async (defaultName, data) => {
-    // the user's own hand: the picker is the point. A save that landed means
-    // the draft's job is done — the PC holds the document now.
+    // the user's own hand: the picker is the point. A save that landed is a
+    // state like any other — the tab's seat follows the file, so the next
+    // restart puts the tab back on the document it now lives in
     const result = await saveBytes(defaultName, data)
-    if (result.ok) void clearDraft()
+    if (result.ok && result.path) void putDraft(result.path, data, result.path)
     return result
   },
   saveDocxNew: async (defaultName, data, auto) => {
@@ -799,7 +1023,7 @@ const api: DesktopApi = {
         : { ok: false as const, error: 'the draft store refused the autosave' }
     }
     const result = await saveBytes(defaultName, data)
-    if (result.ok) void clearDraft()
+    if (result.ok && result.path) void putDraft(result.path, data, result.path)
     return result
   },
   saveDocxTo: () => Promise.resolve({ ok: false, error: 'MCP save needs the desktop app' }),
@@ -1152,13 +1376,67 @@ const aiNamingApi = {
   },
 }
 
+/**
+ * The project chat store, web edition: the AI panel's conversation rides
+ * localStorage under `wordweb.chat.<chatId>` (capped, oldest entries drop).
+ * Unsaved documents bind their history to the TAB (`tab:<wtab>`), saved ones
+ * to the file path — the same binding the desktop build derives from its
+ * project folders. Closing the panel and reopening it (or the whole app)
+ * continues the conversation it left, per document.
+ */
+const CHAT_KEY = (chatId: string) => `chat.${chatId}`
+const CHAT_CAP = 200
+
+function readChat(chatId: string): ChatMessage[] {
+  return store.get<ChatMessage[]>(CHAT_KEY(chatId), [])
+}
+
+function writeChat(chatId: string, msgs: ChatMessage[]): void {
+  store.set(CHAT_KEY(chatId), msgs.slice(-CHAT_CAP))
+}
+
 const projectApi = {
-  resolveChat: () => Promise.resolve(null),
-  appendChat: () => Promise.resolve(null),
-  loadChat: () => Promise.resolve(null),
-  rebindChat: () => Promise.resolve(null),
+  resolveChat: async (args: { filePath: string | null; tempChatId?: string }) => ({
+    projectId: 'web',
+    chatId: args.filePath ? `file:${args.filePath}` : args.tempChatId || `tab:${wtabId()}`,
+  }),
+  appendChat: async (args: {
+    chatId: string
+    role: 'user' | 'assistant'
+    text: string
+    tools?: ChatMessage['tools']
+    attachments?: ChatMessage['attachments']
+    scope?: ChatMessage['scope']
+  }) => {
+    const msgs = readChat(args.chatId)
+    const seq = (msgs[msgs.length - 1]?.seq ?? 0) + 1
+    msgs.push({
+      seq,
+      ts: new Date().toISOString(),
+      role: args.role,
+      text: args.text,
+      ...(args.tools ? { tools: args.tools } : {}),
+      ...(args.attachments ? { attachments: args.attachments } : {}),
+      ...(args.scope ? { scope: args.scope } : {}),
+    })
+    writeChat(args.chatId, msgs)
+  },
+  loadChat: async (args: { chatId: string; limit?: number }) =>
+    readChat(args.chatId).slice(-(args.limit ?? CHAT_CAP)),
+  rebindChat: async (args: { tempChatId: string; newChatId?: string; newFilePath?: string }) => {
+    const target = args.newChatId ?? (args.newFilePath ? `file:${args.newFilePath}` : null)
+    if (!target || target === args.tempChatId) {
+      return { projectId: 'web', chatId: target ?? args.tempChatId }
+    }
+    const msgs = readChat(args.tempChatId)
+    if (msgs.length > 0) writeChat(target, [...readChat(target), ...msgs])
+    store.set(CHAT_KEY(args.tempChatId), [])
+    return { projectId: 'web', chatId: target }
+  },
   listChats: () => Promise.resolve([]),
-  deleteChat: () => Promise.resolve({ ok: true }),
+  deleteChat: async (args: { chatId: string }) => {
+    store.set(CHAT_KEY(args.chatId), [])
+  },
 }
 
 /** install when no preload bridge is present (plain browser) */
@@ -1168,7 +1446,11 @@ export function installWebShim(): void {
   ;(window as any).desktop = api
   ;(window as any).aiNamingApi = aiNamingApi
   ;(window as any).projectApi = projectApi
+  ;(window as any).__wordWebShim = true
   installCloseGuard()
+  // the caret comes back with the window, the viewport rides the seat
+  installFocusRestore()
+  installViewportCapture()
 }
 
 installWebShim()

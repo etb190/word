@@ -2906,6 +2906,31 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [tornDown])
 
+  // The web build's tab seat rides the same writer: every edit burst lands in
+  // the tab's IndexedDB within seconds (the pathless document's write is its
+  // silent save-new; a file-backed document's write is its recovery copy), so
+  // a restart or a kill never loses more than the last keystroke. The desktop
+  // build has no seat and keeps the 30s recovery tick alone.
+  useEffect(() => {
+    if (tornDown || !(window as unknown as Record<string, unknown>).__wordWebShim) return
+    let timer = 0
+    const push = () => {
+      window.clearTimeout(timer)
+      timer = window.setTimeout(() => void writeRecoveryCopyImpl(fileCtxRef.current), 2_500)
+    }
+    const onHide = () => {
+      window.clearTimeout(timer)
+      void writeRecoveryCopyImpl(fileCtxRef.current)
+    }
+    if (editor) editor.on('update', push)
+    window.addEventListener('pagehide', onHide)
+    return () => {
+      if (editor) editor.off('update', push)
+      window.removeEventListener('pagehide', onHide)
+      window.clearTimeout(timer)
+    }
+  }, [tornDown, editor])
+
   // MCP bridge: let an external agent drive this visible editor. Commands arrive
   // from the shell main process and run against the live ctx (refs refresh per render).
   useEffect(() => {
@@ -3322,7 +3347,17 @@ export function App() {
 
   /** new document from the built-in blank template (AI can then generate into it) */
   const newFile = useCallback(
-    () => runGuardedDocumentAction(() => window.desktop.confirmDocumentReplace(), resetFile),
+    () =>
+      runGuardedDocumentAction(
+        () => window.desktop.confirmDocumentReplace(),
+        () => {
+          // the web build's tab seat dies with the deliberate New, or a restart
+          // would bring the replaced document back instead of the blank the
+          // user asked for
+          ;(window as unknown as { __wordNewDoc?: () => void }).__wordNewDoc?.()
+          return resetFile()
+        },
+      ),
     [resetFile],
   )
 
