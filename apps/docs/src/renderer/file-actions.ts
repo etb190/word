@@ -716,11 +716,7 @@ export async function loadFile(
       // never-saved life (the autosave refreshes the store; an explicit save
       // sends it to the PC; the host closing the tab discards it)
       filePath: result.template || result.draft ? null : result.path,
-      fileName: result.draft
-        ? result.name
-        : result.template
-          ? t('appUntitledDocx')
-          : result.name,
+      fileName: result.draft ? result.name : result.template ? t('appUntitledDocx') : result.name,
       hash: result.hash,
       encrypted: result.encrypted,
     })
