@@ -43,7 +43,11 @@ function relaxCspForWeb(): Plugin {
             .replace("img-src 'self' data: blob:", "img-src 'self' data: blob: https:")
             .replace(
               "connect-src 'self'",
-              "connect-src 'self' https: wss: http://127.0.0.1:* http://localhost:*",
+              // blob: too — opening a document hands the picked file over as a
+              // one-shot blob: URL (web-shim openPickedDocx), and fetch() of it
+              // dies with "TypeError: Failed to fetch" when connect-src omits
+              // the scheme (the CSP block surfaces as a plain network error)
+              "connect-src 'self' blob: https: wss: http://127.0.0.1:* http://localhost:*",
             )
             .replace("font-src 'self' data: blob:", "font-src 'self' data: blob: https:")}"`,
       )

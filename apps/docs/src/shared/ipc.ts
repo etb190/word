@@ -6,6 +6,10 @@ export interface OpenFileResult {
   name: string
   /** one-shot URL serving the docx bytes (fetch it exactly once) */
   dataUrl: string
+  /** the bytes themselves when the producer holds them in memory (the web
+   *  picker): loadFile takes this shortcut before the dataUrl fetch, which
+   *  also keeps the open working where fetch(blob:) cannot run */
+  bytes?: ArrayBuffer
   /** sha256 of the original file; original archived under this hash */
   hash: string
   /** the on-disk file is password protected (opened via decrypt; saves re-encrypt) */

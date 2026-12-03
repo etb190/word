@@ -653,7 +653,11 @@ export async function loadFile(
   }
   const generation = ++openGeneration
   try {
-    const fetched = await fetchDocBytes(result.dataUrl)
+    // a producer that holds the bytes (the web picker) hands them over
+    // directly; the one-shot dataUrl fetch stays for the desktop bridge
+    const fetched = result.bytes
+      ? new Uint8Array(result.bytes)
+      : await fetchDocBytes(result.dataUrl)
     // what is made from a template is a document: it saves as a .docx, declared as one
     const bytes = result.template ? await templateAsDocx(fetched) : fetched
     const macrosLeft = result.template === true && /\.dotm$/i.test(result.name)

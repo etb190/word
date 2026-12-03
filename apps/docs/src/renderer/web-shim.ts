@@ -241,6 +241,10 @@ async function openPickedDocx(picked: PickedFile): Promise<OpenDocxResult> {
     path: file.name,
     name: file.name,
     dataUrl,
+    // the bytes ride along: loadFile takes this shortcut instead of fetching
+    // the blob: URL back (one less hop, and the open works even where a
+    // fetch(blob:) would be refused)
+    bytes: bytes.buffer as ArrayBuffer,
     hash: await sha256Hex(bytes),
   }
 }
@@ -584,16 +588,24 @@ const api: DesktopApi = {
   onOpenDocx: () => () => {},
   onRenamedDocx: () => () => {},
 
-  saveDocx: async (path, data) => {
+  saveDocx: async (path, data, auto) => {
     const handle = await idbGet<FileSystemFileHandle>(`handle:${path}`)
     if (!handle) {
-      // no writable handle in this session (picked before a reload): Save As
-      const result = await saveBytes(path, data)
+      // no writable handle in this session (picked before a reload): Save As —
+      // but an AUTOSAVE must never put a dialog in the user's way (it fires on
+      // a timer and on window blur, which read as "randomly asking to save");
+      // it stays dirty and the next explicit save (Ctrl+S, the ribbon) picks
+      const result = auto
+        ? { ok: false as const, error: 'autosave has no writable handle' }
+        : await saveBytes(path, data)
       return { ok: result.ok, error: result.error }
     }
     try {
       const perm = (await (handle as any).queryPermission?.({ mode: 'readwrite' })) ?? 'granted'
       if (perm === 'prompt') {
+        // same rule when the handle exists but its grant went stale across a
+        // reload: requesting it pops a dialog, so an autosave defers instead
+        if (auto) return { ok: false, error: 'autosave lacks write permission' }
         const granted =
           (await (handle as any).requestPermission({ mode: 'readwrite' })) === 'granted'
         if (!granted) return { ok: false, error: 'write permission denied' }
