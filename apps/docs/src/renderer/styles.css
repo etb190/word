@@ -20648,40 +20648,49 @@ span[data-ea-brackets='curly']::after {
   margin-inline-end: auto;
 }
 
-/* ================= the reader's page card, carried into the word processor ================= */
-/* The PDF editor draws the document on a dark field with one rounded card
-   (KillerPDF's canvas: #1c1c1c field, #3a3a3a card, a 1px #555555 ring, RadCard
-   6 corners, pages clipped to 4px). The word processor's pages container copies
-   that presentation, so the document reads as the same card everywhere the app
-   is hosted. */
-.workspace {
-  background: #1c1c1c;
-}
+/* ================= the reader's document card, around the WHOLE app ================= */
+/* The PDF editor draws its document on a dark field with one rounded card
+   (KillerPDF's canvas: #1c1c1c field, #3a3a3a interior, a 1px #555555 ring,
+   RadCard 6 corners, pages clipped to 4px). The word processor copies that
+   presentation with the ENTIRE app inside the card - title bar, ribbon,
+   canvas, status bar - so the app reads as the same card the reader draws,
+   in every surface that hosts it. Screen only: print/PDF export keeps the
+   plain white page. */
+@media screen {
+  body {
+    background: #1c1c1c; /* the shared dark field around the card */
+  }
 
-.editor-scroll {
-  margin: 0 8px 8px 0;
-  background: #3a3a3a;
-  border: 1px solid #555555;
-  border-radius: 6px;
-  box-shadow: 0 2px 12px rgb(0 0 0 / 45%);
-}
+  .app {
+    /* the card: the whole app, one rounded surface */
+    box-sizing: border-box;
+    height: calc(100% - 8px);
+    margin: 0 8px 8px 0; /* flush top and left; the reader's 8px gutters right/bottom */
+    background: var(--chrome-bg);
+    border: 1px solid #555555; /* PaneBorderBrush */
+    border-radius: 6px; /* RadCard 6 */
+    overflow: hidden;
+    box-shadow: 0 2px 12px rgb(0 0 0 / 45%); /* PaneShadow */
+  }
 
-/* the start page keeps its own surface; it just gains the card's frame */
-.editor-scroll.start-screen-host {
-  background: var(--surface);
-}
+  /* the canvas the pages sit on: the card's own interior, the reader's
+     #3a3a3a in every theme */
+  .workspace {
+    background: #3a3a3a;
+  }
 
-/* the vertical ruler rides the card itself, not a canvas-colored strip */
-.vruler-bar {
-  background: transparent;
-}
+  /* the vertical ruler rides the canvas itself, not a chrome-colored strip */
+  .vruler-bar {
+    background: transparent;
+  }
 
-/* the pages, clipped to the reader's 4px corners (every page-like surface:
-   the live sheet, the multi-page grid's slots and live window, the print
-   preview's pages and the navigation thumbs) */
-.doc-page,
-.doc-zoom.multipage .doc-live,
-.mp-slot,
-.nav-thumb {
-  border-radius: 4px;
+  /* the pages, clipped to the reader's 4px corners (every page-like surface:
+     the live sheet, the multi-page grid's slots and live window, the print
+     preview's pages and the navigation thumbs) */
+  .doc-page,
+  .doc-zoom.multipage .doc-live,
+  .mp-slot,
+  .nav-thumb {
+    border-radius: 4px;
+  }
 }
