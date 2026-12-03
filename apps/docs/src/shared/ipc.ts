@@ -20,6 +20,10 @@ export interface OpenFileResult {
   template?: boolean
   /** a document made in the app that no file holds yet: closing it asks to save */
   unsaved?: boolean
+  /** the web build's never-saved draft coming back from the store: opens
+   *  pathless under its own name (the draft keeps its life — an explicit save
+   *  sends it to the PC, closing the host tab discards it) */
+  draft?: boolean
 }
 
 /** Password-protected (ECMA-376 encrypted) docx: the renderer prompts for the
@@ -488,6 +492,12 @@ export interface DesktopApi {
   discardDocPasswordIntents(throughRevision: number): Promise<{ ok: boolean }>
   /** mark the renderer ready and consume a file passed by Finder/Explorer at launch */
   consumePendingOpenDocx(): Promise<OpenDocxResult>
+  /** web build only: the per-tab draft store for never-saved documents exists.
+   *  Undefined on the desktop (its default folder plays that role) — the App
+   *  gates the pathless autosave tick and the draft's own roads on this. */
+  draftSupported?(): boolean
+  /** web build only: clears this tab's draft (a failed draft open must not retry every launch) */
+  clearDraft?(): Promise<void>
   /** returns true when this tab was created via "New Document" and should start blank */
   consumeNewBlankDoc(): Promise<boolean>
   /** AI-authored content queued for this tab by create_document; one-shot, null when none */
@@ -579,10 +589,13 @@ export interface DesktopApi {
     passwordIntentPending?: boolean
     dataUrl?: string
   }>
-  /** first save of a new document: silently writes into the default folder, no dialog */
+  /** first save of a new document: silently writes into the default folder, no
+   *  dialog. The web build has no default folder: auto=true parks the bytes in
+   *  the per-tab draft store instead — never a dialog under the user's hands */
   saveDocxNew(
     defaultName: string,
     data: ArrayBuffer,
+    auto?: boolean,
   ): Promise<{
     ok: boolean
     path?: string

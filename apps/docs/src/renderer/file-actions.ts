@@ -712,8 +712,15 @@ export async function loadFile(
     noteDocumentSwapped()
     ctx.setDoc({
       parsed,
-      filePath: result.template ? null : result.path,
-      fileName: result.template ? t('appUntitledDocx') : result.name,
+      // a draft coming back from the store opens pathless: it keeps its
+      // never-saved life (the autosave refreshes the store; an explicit save
+      // sends it to the PC; the host closing the tab discards it)
+      filePath: result.template || result.draft ? null : result.path,
+      fileName: result.draft
+        ? result.name
+        : result.template
+          ? t('appUntitledDocx')
+          : result.name,
       hash: result.hash,
       encrypted: result.encrypted,
     })
@@ -1808,6 +1815,7 @@ async function saveOnce(
         : await window.desktop.saveDocxNew(
             dialogNameFor(newDocName, autoName, doc.fileName),
             buffer,
+            auto,
           )
       if (!result.ok) {
         const exportAs = (result as Awaited<ReturnType<typeof window.desktop.saveDocxAs>>).exportAs

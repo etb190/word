@@ -3275,6 +3275,10 @@ export function App() {
         // line explaining why (github.com/genspark-ai/genoffice issue #102).
         // 'password': the prompt is up; its cancel path lands on blank instead.
         const outcome = pending ? await loadFile(pending) : 'canceled'
+        // a draft that no longer opens (bytes a newer schema dropped) must not
+        // retry and fail on every launch: its life ends with the failed open
+        if (pending && 'draft' in pending && pending.draft && outcome === 'failed')
+          void window.desktop.clearDraft?.()
         if (outcome === 'canceled') await resetFile()
         if (aiContent && !pending) {
           // fileCtxRef refreshes per render: wait until resetFile's setDoc landed
@@ -8054,9 +8058,18 @@ export function App() {
     }
   }, [doc, save, autoSave])
 
-  // autosave: every 30s and on window blur, silently persist pending changes
+  // autosave: every 30s and on window blur, silently persist pending changes.
+  // A file-backed document obeys the auto-save setting; a never-saved document
+  // autosaves only where a draft store exists (the web build): its autosave IS
+  // the draft write — silent, no dialog, the store is its disk — exactly the
+  // "save in localstorage without me saving it manually" road.
   useEffect(() => {
-    if (tornDown || !autoSave || !doc || !doc.filePath) return
+    if (tornDown || !doc) return
+    if (doc.filePath) {
+      if (!autoSave) return
+    } else if (!window.desktop.draftSupported?.()) {
+      return
+    }
     const tick = () => {
       if (!isDocDirty(fileCtxRef.current)) return
       if (editor?.view.composing) return // don't interrupt IME input

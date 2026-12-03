@@ -105,6 +105,63 @@ async function idbGet<T>(key: string): Promise<T | undefined> {
   }
 }
 
+async function idbDel(key: string): Promise<void> {
+  try {
+    const db = await idb()
+    db.transaction('kv', 'readwrite').objectStore('kv').delete(key)
+  } catch {
+    /* best-effort */
+  }
+}
+
+/* --------------------------------------------------------------- drafts ---
+ *
+ * The browser build has no default folder to write into (the desktop's
+ * saveDocxNew writes silently; the web's only disk is the picker dialog), so
+ * the autosave of a never-saved document parks its bytes here instead of
+ * putting a dialog in the user's hands. The draft's own law, end to end:
+ *
+ *   - it saves itself (the autosave tick, window blur, an AI run) — no
+ *     dialog, ever, until the user chooses Save themselves
+ *   - it survives anything short of the owner's hand: a reload, the app
+ *     closing, the machine shutting down — the next launch puts it back
+ *   - it dies only when the tab that owns it closes (the docsy2 host runs
+ *     __wordHostClosed on the page first), the user saves it on the PC (a
+ *     real save), or another file takes its place (an open)
+ *
+ * Each docsy2 word tab lives under its own key: the host opens the app at
+ * #wtab=<id>, so two tabs typing two unsaved documents keep two drafts. */
+
+const DRAFT_IDB_KEY = `draft:${/(?:^|[#&])wtab=(\d+)/.exec(location.hash)?.[1] ?? 'app'}`
+
+interface DraftBlob {
+  name: string
+  bytes: ArrayBuffer
+  hash: string
+  at: number
+}
+
+async function putDraft(name: string, data: ArrayBuffer): Promise<boolean> {
+  try {
+    const hash = await sha256Hex(new Uint8Array(data))
+    const blob: DraftBlob = { name, bytes: data, hash, at: Date.now() }
+    await idbPut(DRAFT_IDB_KEY, blob)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function clearDraft(): Promise<void> {
+  await idbDel(DRAFT_IDB_KEY)
+}
+
+// the host's tab-close hand: docsy2 runs this on a word webview before it
+// closes it — "we got rid of it", the draft's life ends with its tab
+;(window as any).__wordHostClosed = () => {
+  void idbDel(DRAFT_IDB_KEY)
+}
+
 /* ------------------------------------------------------------------- helpers */
 
 function listeners<T>(): { emit: (v: T) => void; subscribe: (fn: (v: T) => void) => () => void } {
@@ -235,6 +292,10 @@ async function openPickedDocx(picked: PickedFile): Promise<OpenDocxResult> {
   if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
     return { needsPassword: true, path: file.name, name: file.name }
   }
+  // a real file takes the stage: this tab's draft — a never-saved document the
+  // app was holding — has been replaced, and its life ends here (the draft's
+  // own law: it rides until the owner's hand or another file takes its place)
+  await clearDraft()
   currentDocPath = file.name
   const dataUrl = URL.createObjectURL(new Blob([bytes], { type: DOCX_MIME }))
   return {
@@ -575,7 +636,22 @@ const api: DesktopApi = {
   setDocPassword: () => Promise.resolve({ ok: false }),
   docPasswordIntentRevision: () => Promise.resolve(0),
   discardDocPasswordIntents: () => Promise.resolve({ ok: true }),
-  consumePendingOpenDocx: () => Promise.resolve(null),
+  consumePendingOpenDocx: async () => {
+    // the draft IS the pending open: a document the app never saved rides its
+    // own tab's key and comes back here on the next launch, until the tab that
+    // owns it closes, the user saves it on the PC, or another file takes its
+    // place — exactly the life the ask spelled out
+    const d = await idbGet<DraftBlob>(DRAFT_IDB_KEY)
+    if (!d?.bytes?.byteLength) return null
+    return {
+      path: '',
+      name: d.name || 'Draft.docx',
+      dataUrl: URL.createObjectURL(new Blob([d.bytes], { type: DOCX_MIME })),
+      bytes: d.bytes,
+      hash: d.hash || '',
+      draft: true,
+    }
+  },
   consumeNewBlankDoc: () => Promise.resolve(false),
   consumeAiDocContent: () => Promise.resolve(null),
   consumeHeadlessExport: () => Promise.resolve(null),
@@ -701,12 +777,41 @@ const api: DesktopApi = {
     }
   },
 
-  saveDocxAs: (defaultName, data) => saveBytes(defaultName, data),
-  saveDocxNew: (defaultName, data) => saveBytes(defaultName, data),
+  saveDocxAs: async (defaultName, data) => {
+    // the user's own hand: the picker is the point. A save that landed means
+    // the draft's job is done — the PC holds the document now.
+    const result = await saveBytes(defaultName, data)
+    if (result.ok) void clearDraft()
+    return result
+  },
+  saveDocxNew: async (defaultName, data, auto) => {
+    // the desktop's saveDocxNew writes silently into the default folder; the
+    // browser has no default folder, and its only disk was the picker dialog —
+    // which is how an AUTOSAVE of a never-saved document (the AI run's own
+    // silent save, the draft tick) kept popping Save As under the user's
+    // hands. An autosave now parks the bytes in the draft store and reports
+    // success: the document marks itself saved, the draft store IS its disk,
+    // and the next launch puts it back. An explicit save keeps the picker.
+    if (auto) {
+      const stored = await putDraft(defaultName, data)
+      return stored
+        ? { ok: true as const }
+        : { ok: false as const, error: 'the draft store refused the autosave' }
+    }
+    const result = await saveBytes(defaultName, data)
+    if (result.ok) void clearDraft()
+    return result
+  },
   saveDocxTo: () => Promise.resolve({ ok: false, error: 'MCP save needs the desktop app' }),
   onMcpCommand: () => () => {},
   reportMcpResult: () => {},
   signalMcpReady: () => {},
+
+  // draft-store capability: the App runs the autosave tick for a never-saved
+  // document only where a draft store exists (the web build). The desktop has
+  // its default folder; both optional members answer undefined there.
+  draftSupported: () => true,
+  clearDraft: () => clearDraft(),
 
   getRecentFiles: () => Promise.resolve(recent()),
   pickImage: async () => {
