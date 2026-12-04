@@ -46,8 +46,9 @@ describe('docStyleCss character formatting from styles.xml', () => {
       /\[data-style="ChangeType"\] \{[^}]*background-color:#000000;--docs-paper-ink:#fff;color:var\(--docs-paper-ink\)/,
     )
     // the dark page remaps the fill light, so the auto ink goes paper-dark like run-level data-ink
+    // (the ink twin IS the paper tone: DARK_PAPER_HEX, Word-dark's #2b2b2b sheet)
     expect(css).toMatch(
-      /\.page-dark \.doc-page \[data-style="ChangeType"\][^{]*\{ background:#[0-9a-f]{6};--docs-paper-ink:#1e1e1e \}/,
+      /\.page-dark \.doc-page \[data-style="ChangeType"\][^{]*\{ background:#[0-9a-f]{6};--docs-paper-ink:#2b2b2b \}/,
     )
   })
 

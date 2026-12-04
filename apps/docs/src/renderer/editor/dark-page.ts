@@ -18,9 +18,13 @@
  * dark paper tone so authored white lands exactly on the paper color.
  */
 
-/** dark paper tone; `--docs-paper` under `.page-dark` must equal darkPageColor('#ffffff') */
-export const DARK_PAPER_HEX = '#1e1e1e'
-const PAPER_FLOOR = 0x1e / 255
+/** dark paper tone; `--docs-paper` under `.page-dark` must equal darkPageColor('#ffffff')
+ *  Word-dark's page: a mid dark gray, one step LIGHTER than the workspace canvas
+ *  (#1e1e1e) so the page reads as the sheet and the field around it stays the
+ *  app's own near-black - the old #1e1e1e paper under the lighter #3d3d3d canvas
+ *  inverted the two and read as a weird black slab under the document. */
+export const DARK_PAPER_HEX = '#2b2b2b'
+const PAPER_FLOOR = 0x2b / 255
 
 // Univer's invert-rgb matrix (hue-preserving luminance inversion)
 const M = [

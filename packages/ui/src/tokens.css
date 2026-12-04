@@ -103,7 +103,12 @@
   --surface: #1e1e1e;
   --surface-subtle: #2a2a2a;
   --chrome-bg: #252525;
-  --canvas: #2b2b2b;
+  /* the band under the papers: Word-dark's near-black, one tone with the
+     surface. It must stay DARKER than the page-dark paper (#2b2b2b, see
+     apps/docs styles.css .page-dark): the paper is the sheet, the canvas is
+     the desk - a lighter canvas under a darker paper floated a weird black
+     slab under the document (the old #2b2b2b). */
+  --canvas: #1e1e1e;
   --border: #3a3a3a;
   --border-subtle: #3a3a3a;
   --border-strong: #555;
@@ -164,7 +169,7 @@
     --surface: #1e1e1e;
     --surface-subtle: #2a2a2a;
     --chrome-bg: #252525;
-    --canvas: #2b2b2b;
+    --canvas: #1e1e1e;   /* darker than the page-dark paper (#2b2b2b) - see above */
     --border: #3a3a3a;
     --border-subtle: #3a3a3a;
     --border-strong: #555;

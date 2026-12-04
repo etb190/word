@@ -5977,7 +5977,13 @@ th[data-rev-fmt] {
 /* dark page in the light theme: Word's gray band around the dark paper — one
    variable override, every canvas-band rule below reads var(--canvas) */
 .workspace-dark {
-  --canvas: #3d3d3d;
+  /* the canvas under the papers: Word-dark's near-black, one tone with the app
+     chrome and the AI pane - NOT the old #3d3d3d, which floated a lighter gray
+     slab around the (darker) papers and read as an inverted, weird field: the
+     black page showed as a hole punched into gray at the page's bottom and
+     right. The paper is now the lighter tone (see .page-dark), the way Word's
+     dark mode paints it. */
+  --canvas: #1e1e1e;
 }
 
 /* ---- Dark page (View ▸ Dark Mode; the dark theme's default) ----
@@ -5992,7 +5998,7 @@ th[data-rev-fmt] {
   .page-dark {
     --ai-highlight: #483d1e;
     --ai-highlight-border: #d9a71e;
-    --docs-paper: #1e1e1e;
+    --docs-paper: #2b2b2b;
     --docs-paper-ink: #ffffff;
     --docs-paper-ink-dim: #d2d2d2;
     --docs-paper-ink-mid: #b4b4b4;
@@ -6010,7 +6016,7 @@ th[data-rev-fmt] {
     --docs-paper-crop-mark: #606060;
     --docs-paper-chip-bg: #222222;
     --docs-paper-select-bg: #222a32;
-    --docs-paper-stripe: #2b2b2b;
+    --docs-paper-stripe: #373737;
     --docs-paper-chart-grid: #393939;
     --docs-paper-chart-border: #3f3f3f;
     --docs-paper-field-bg: rgb(255 255 255 / 7%);
@@ -6030,7 +6036,7 @@ th[data-rev-fmt] {
     --docs-paper-rev-color-pink: #b41eb4;
     --docs-paper-rev-color-red: #ff6969;
     --docs-paper-rev-color-yellow: #b4b41e;
-    --docs-paper-rev-color-white: #1e1e1e;
+    --docs-paper-rev-color-white: #2b2b2b;
     --docs-paper-rev-color-darkBlue: #b4b4ff;
     --docs-paper-rev-color-teal: #68d9d9;
     --docs-paper-rev-color-green: #b4ffb4;
@@ -20677,6 +20683,18 @@ span[data-ea-brackets='curly']::after {
      #3a3a3a in every theme */
   .workspace {
     background: #3a3a3a;
+  }
+
+  /* the dark page's desk: Word-dark paints the field around the sheets DARKER
+     than the dark paper - the paper reads as the sheet (#2b2b2b, see
+     .page-dark), the desk stays the app's near-black. The card interior above
+     (#3a3a3a, the light-page look) inverts the two when the page goes dark: a
+     near-black sheet floating on lighter gray, a weird black slab showing
+     under the document's bottom and right. var(--canvas): #1e1e1e from the
+     dark theme's tokens (packages/ui tokens.css), #1e1e1e from .workspace-dark
+     when the light theme hosts the dark page. */
+  .workspace.page-dark {
+    background: var(--canvas);
   }
 
   /* the vertical ruler rides the canvas itself, not a chrome-colored strip */
